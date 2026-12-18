@@ -228,6 +228,35 @@ test("_internal.usageFromOverview 支持没有 totalRemaining 时用 total-used 
   assert.equal(u.windows[0].used, 25)
 })
 
+test("usageFromOverview 保留小数（8999.9913 → 8,999.99），并用 total-remaining 算套餐已用", () => {
+  const u = _internal.usageFromOverview({
+    totalCredit: 9000,
+    totalRemainingCredit: 8999.9913,
+    totalConsumedCredit: 0.0087,
+    monthlyConsumedCredit: 0.0087,
+    activePackages: [
+      { packageDisplayName: "邀请奖励(被推荐人)", totalCredit: 2000, remainingCredit: 1999.9913, expireDays: 30 },
+    ],
+  }, "t1")
+  assert.equal(u.windows[0].name, "Credits")
+  assert.equal(u.windows[0].balance, 8999.9913)
+  assert.equal(u.windows[0].balanceText, "8,999.99")
+  assert.equal(u.windows[0].limit, 9000)
+  assert.equal(u.windows[1].display, "0.01 credits")
+  const pkg = u.windows[2]
+  assert.equal(pkg.limit, 2000)
+  assert.ok(pkg.amount > 0 && pkg.amount < 0.01)
+  assert.equal(pkg.display, "1,999.99 / 2,000 credits")
+  assert.ok(pkg.used > 0)
+  assert.ok(pkg.resetsAt)
+})
+
+test("usageFromOverview 大额整数保持原格式，true zero 仍显示 0", () => {
+  const u = _internal.usageFromOverview({ totalCredit: 13000, totalRemainingCredit: 13000, monthlyConsumedCredit: 0 }, "t1")
+  assert.equal(u.windows[0].balanceText, "13,000")
+  assert.equal(u.windows[1].display, "0 credits")
+})
+
 test("clientBrowserLoginAuthorize: oauth 返回 method=auto 的云端中转页面，不再让用户粘贴验证码", async () => {
   const hooks = await MaasPlugin({})
   const oauth = hooks.auth.methods.find((m) => m.type === "oauth")

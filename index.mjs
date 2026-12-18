@@ -27,7 +27,7 @@ const API_BASE = "https://maas-api.antdigital.com/v1"
 const OPENAI_MODELS_URL = "https://maas-api.antdigital.com/compatible-mode/v1/models"
 const CONSOLE_BASE = "https://maas.antdigital.com"
 const FREE_MODELS_URL = "https://maas.antdigital.com/api/v1/model-service/public/page-list"
-const UA = "magpie-maas/0.1.3"
+const UA = "magpie-maas/0.1.5"
 const TIMEOUT_MS = 20000
 
 const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMyZjZiZmYiLz48cGF0aCBkPSJNMTQgNDVWMTloN2wxMSAxNSAxMS0xNWg3djI2aC03VjMwTDMyIDQyIDIxIDMwdjE1eiIgZmlsbD0iI2ZmZiIvPjwvc3ZnPg=="
@@ -41,7 +41,8 @@ function toNumber(v) {
 function fmtNum(n) {
   const x = toNumber(n)
   if (x === undefined) return String(n ?? "")
-  return Math.round(x).toLocaleString("en-US")
+  // 不要四舍五入成整数：控制台 8,999.9913 → 8,999.99，0.0087 → 0.01
+  return x.toLocaleString("en-US", { maximumFractionDigits: 2 })
 }
 
 function bearerHeaders(apiKey) {
@@ -245,16 +246,22 @@ function usageFromOverview(d, tenantId) {
     if (!p || typeof p !== "object") continue
     const pTotal = toNumber(p.totalCredit)
     const pRemain = toNumber(p.remainingCredit)
-    const pUsed = toNumber(p.usedCredit)
+    // 真实接口不返回 usedCredit（只有 totalCredit/remainingCredit）；用差额算已用，
+    // 否则像 0.01/2000 这样的消费会显示成 0。
+    const pUsed = toNumber(p.usedCredit) ?? (pTotal !== undefined && pRemain !== undefined ? Math.max(0, pTotal - pRemain) : undefined)
     const name = p.packageDisplayName || p.packageName || p.packageCode || "Credits 套餐"
     const w = { name, aside: true, unit: "credits" }
     if (pTotal !== undefined) w.limit = pTotal
     if (pUsed !== undefined) w.amount = pUsed
     if (pTotal !== undefined && pUsed !== undefined) {
       w.used = pTotal > 0 ? (100 * pUsed) / pTotal : 0
-       w.display = `${fmtNum(pRemain ?? pTotal - pUsed)} / ${fmtNum(pTotal)} credits`
+      w.display = `${fmtNum(pRemain ?? pTotal - pUsed)} / ${fmtNum(pTotal)} credits`
     }
     if (p.expireTime) w.resetsAt = String(p.expireTime)
+    else {
+      const expireDays = toNumber(p.expireDays)
+      if (expireDays !== undefined) w.resetsAt = new Date(Date.now() + expireDays * 86400000).toISOString()
+    }
     windows.push(w)
   }
 
