@@ -27,7 +27,7 @@ const API_BASE = "https://maas-api.antdigital.com/v1"
 const OPENAI_MODELS_URL = "https://maas-api.antdigital.com/compatible-mode/v1/models"
 const CONSOLE_BASE = "https://maas.antdigital.com"
 const FREE_MODELS_URL = "https://maas.antdigital.com/api/v1/model-service/public/page-list"
-const UA = "magpie-maas/0.1.5"
+const UA = "magpie-maas/0.1.6"
 const TIMEOUT_MS = 20000
 
 const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMyZjZiZmYiLz48cGF0aCBkPSJNMTQgNDVWMTloN2wxMSAxNSAxMS0xNWg3djI2aC03VjMwTDMyIDQyIDIxIDMwdjE1eiIgZmlsbD0iI2ZmZiIvPjwvc3ZnPg=="
@@ -508,6 +508,7 @@ async function browserLoginAuthorize(inputs) {
         return {
           type: "success",
           key: apiKey,
+          accountId: String(r.tenantId),
           metadata: {
             consoleCookie: r.cookie,
             tenantId: r.tenantId,
@@ -663,6 +664,7 @@ async function clientBrowserLoginAuthorize(inputs) {
         return {
           type: "success",
           key: apiKey,
+          accountId: tenantId,
           metadata: { consoleCookie: cookie, tenantId, ...(email ? { email } : {}) },
         }
       } finally {
