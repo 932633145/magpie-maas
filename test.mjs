@@ -170,3 +170,56 @@ test("_internal.usageFromOverview 支持没有 totalRemaining 时用 total-used 
   assert.equal(u.windows[0].amount, 250)
   assert.equal(u.windows[0].used, 25)
 })
+
+test("clientBrowserLoginAuthorize: oauth 返回客户端浏览器可打开的 url，method=code，不启动服务器 Chrome", async () => {
+  const hooks = await MaasPlugin({})
+  const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
+  assert.equal(typeof oauth.authorize, "function")
+  assert.match(oauth.label, /当前电脑的浏览器/)
+  const flow = await oauth.authorize({ apiKey: "sk-test" })
+  assert.equal(flow.method, "code")
+  assert.equal(flow.url, "https://maas.antdigital.com/console/token-plan")
+  assert.match(flow.instructions, /当前电脑的浏览器/)
+  assert.match(flow.instructions, /dtmaas_user_info/)
+  assert.equal(typeof flow.callback, "function")
+})
+
+test("clientBrowserLoginAuthorize.callback: 粘贴 tenantId+cookie JSON → 验证控制台后保存 metadata", async () => {
+  const orig = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), cookie: init?.headers?.Cookie })
+    return jsonResponse({ success: true, data: { totalRemainingCredit: 123 } })
+  }
+  try {
+    const hooks = await MaasPlugin({})
+    const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
+    const flow = await oauth.authorize({ apiKey: "sk-test" })
+    const out = await flow.callback(JSON.stringify({ tenantId: "t-1", cookie: "sid=abc; x=1", email: "a@b.com" }))
+    assert.equal(out.type, "success")
+    assert.equal(out.key, "sk-test")
+    assert.equal(out.metadata.tenantId, "t-1")
+    assert.equal(out.metadata.consoleCookie, "sid=abc; x=1")
+    assert.equal(out.metadata.email, "a@b.com")
+    assert.match(seen[0].url, /\/tenants\/t-1\/credit\/plan\/overview$/)
+    assert.equal(seen[0].cookie, "sid=abc; x=1")
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("clientBrowserLoginAuthorize.callback: 无 Cookie/非法粘贴返回 failed", async () => {
+  const hooks = await MaasPlugin({})
+  const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
+  const flow = await oauth.authorize({ apiKey: "sk-test" })
+  const out = await flow.callback("not-a-json")
+  assert.equal(out.type, "failed")
+  assert.match(out.error, /tenantId/)
+})
+
+test("_internal.parseBrowserLoginCode 支持 JSON / 竖线 / 两行格式", () => {
+  assert.deepEqual(_internal.parseBrowserLoginCode('{"tenantId":"t1","cookie":"a=b; c=d"}'), { tenantId: "t1", cookie: "a=b; c=d", email: "" })
+  assert.equal(_internal.parseBrowserLoginCode("t2|a=b; c=d").tenantId, "t2")
+  assert.equal(_internal.parseBrowserLoginCode("t3\nCookie: a=b; c=d").cookie, "Cookie: a=b; c=d")
+  assert.equal(_internal.parseBrowserLoginCode(""), null)
+})

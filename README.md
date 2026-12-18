@@ -31,27 +31,32 @@
 在 [maas.antdigital.com](https://maas.antdigital.com) 控制台 → API Key 页面创建，形如 `sk-...`。
 保存后即可使用：`provider.models` 会自动拉取这个 Key 可访问的模型并刷新目录。
 
-### 2. 浏览器登录（自动获取 Cookie / 租户 ID）— 用于「剩余积分」
+### 2. 浏览器登录（用当前电脑的浏览器）— 用于「剩余积分」
 
-`auth.usage` 的控制台接口是 Cookie 登录态（AntCloud IAM）。选「**浏览器登录（自动获取 Cookie / 租户 ID）**」这个登录方式，**不用手填 Cookie 和租户 ID**：
+`auth.usage` 的控制台接口是 Cookie 登录态（AntCloud IAM）。选「**浏览器登录（在当前电脑的浏览器打开）**」这个登录方式。
+在云端 Magpie 上也可用：**不会在服务器上找 Chrome**，而是由 Magpie 把 DTMaaS 控制台在**你当前电脑的浏览器**里打开。
 
 1. 按提示填一次 DTMaaS API Key（和 API Key 登录用同一个 Key，成功后合并到同一个账号）。
-2. 插件自动弹出一个专用 Chrome / Edge 窗口（独立 `--user-data-dir`，登录态可复用）打开
-   `https://maas.antdigital.com/console/token-plan`。
-3. 在这个窗口里正常登录蚂蚁数科控制台。
-4. 登录成功后，插件通过 Chrome DevTools Protocol 自动读取：
-   - `Network.getCookies` → 控制台会话 Cookie（含 HttpOnly）
-   - localStorage 的 `dtmaas_user_info` → `tenantId`（缺省回退 `userId`）
-5. 自动写入账号 metadata（`consoleCookie` / `tenantId`），`auth.usage` 马上显示 **Credits 剩余**。
+2. Magpie 在你当前电脑的浏览器打开 `https://maas.antdigital.com/console/token-plan`，在里面正常登录。
+3. 按 F12 打开开发者工具 → Console（控制台），粘贴下面这行并回车（它会把结果复制到剪贴板）：
 
-> 若同时弹出了普通浏览器的标签页，请忽略它，用专用登录窗口。
-> 专用窗口的配置目录是 `%TEMP%\magpie-maas-login-profile`，登录一次后会记住登录态，下次点「浏览器登录」可直接成功。
+   ```js
+   const i=JSON.parse(localStorage.getItem('dtmaas_user_info')||'{}');copy(JSON.stringify({tenantId:i.tenantId||i.userId||'',email:i.email||'',cookie:document.cookie}))
+   ```
+
+4. 回到 Magpie 的登录框，把整段 JSON 粘进去提交。
+5. 插件会用 `tenantId` + Cookie 调一次 `credit/plan/overview` 验证，成功后写入账号 metadata（`consoleCookie` / `tenantId`），`auth.usage` 马上显示 **Credits 剩余**。
+
+> 若提示 HTTP 403（部分 HttpOnly Cookie 不在 `document.cookie` 里）：F12 → Network → 刷新页面 → 点任一
+> `maas.antdigital.com` 的请求 → Headers → Request Headers → 复制 `Cookie:` 的整行值，把它替换 JSON 的 `cookie` 字段后再提交。
 
 登录后账号卡片会显示 **Credits 剩余**（`balance` 窗口，magpie 显示“剩余 N 积分”，路由按剩余数决定先后），
 下面还带「本月已消费 Credits」和每个生效套餐的明细（套餐名 / 已用 / 总量 / 到期日）。
 
 不登录浏览器也能正常用模型（API Key 方式），只是看不到积分。
-可用环境变量 `MAGPIE_MAAS_BROWSER` 指定 Chrome/Edge 的 exe 路径（默认自动找系统里的 Chrome / Edge）。
+
+> 本机 Magpie（和用户同一台电脑）仍保留了旧的 Chrome CDP 自动读取函数（`browserLoginAuthorize`），
+> 但页面上的登录按钮现在走的是上面这条「当前电脑浏览器」的流程，云服务器上没有 Chrome 也能用。
 
 ## 数据口径
 

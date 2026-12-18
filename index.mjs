@@ -476,6 +476,82 @@ async function browserLoginAuthorize(inputs) {
   }
 }
 
+function parseBrowserLoginCode(raw) {
+  const text = String(raw || "").trim()
+  if (!text) return null
+  try {
+    const obj = JSON.parse(text)
+    if (obj && typeof obj === "object") {
+      const tenantId = String(obj.tenantId ?? obj.tenant_id ?? obj.userId ?? "").trim()
+      const cookie = String(obj.cookie ?? obj.consoleCookie ?? "").trim()
+      const email = String(obj.email ?? obj.userEmail ?? "").trim()
+      if (tenantId && cookie) return { tenantId, cookie, email }
+    }
+  } catch {}
+  // 容忍 1) "tenantId|cookie" 或 2) 两行：第一行 tenantId，第二行整行 cookie
+  if (text.includes("|")) {
+    const i = text.indexOf("|")
+    const tenantId = text.slice(0, i).trim()
+    const cookie = text.slice(i + 1).trim()
+    if (tenantId && cookie) return { tenantId, cookie, email: "" }
+  }
+  const lines = text.split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
+  if (lines.length >= 2 && lines[0].length <= 64 && !lines[0].includes("=")) {
+    return { tenantId: lines[0], cookie: lines.slice(1).join(" "), email: "" }
+  }
+  return null
+}
+
+/**
+ * 云端（或任何 Magpie 不在用户电脑上）的浏览器登录。
+ *
+ * 不能用服务器上的 Chrome：服务器没有桌面浏览器，就算有也不是用户登录态。
+ * 改为让 magpie 在「用户当前电脑的浏览器」里打开 DTMaaS 控制台（oauth 的 url 由
+ * 客户端浏览器打开），用户登录后把控制台里的一小段 JSON（tenantId + Cookie）粘回来。
+ */
+async function clientBrowserLoginAuthorize(inputs) {
+  const apiKey = String(inputs?.apiKey || "").trim()
+  if (!apiKey) throw new Error("请先填 DTMaaS API Key（和 API Key 登录同一个 Key）")
+  const snippet =
+    "const i=JSON.parse(localStorage.getItem('dtmaas_user_info')||'{}');" +
+    "copy(JSON.stringify({tenantId:i.tenantId||i.userId||'',email:i.email||'',cookie:document.cookie}))"
+
+  return {
+    url: `${CONSOLE_BASE}/console/token-plan`,
+    instructions:
+      "已在你当前电脑的浏览器打开 DTMaaS 控制台（不是在服务器上开浏览器）。登录后按 F12 打开开发者工具 → Console（控制台），粘贴下面这行回车，它会把结果复制到剪贴板；回到这里把整段 JSON 粘到输入框提交：\n" +
+      snippet + "\n" +
+      "如果提示 Cookie 不完整（HTTP 403）：F12 → Network → 刷新页面 → 点任一 maas.antdigital.com 的请求 → Headers → Request Headers → 复制 Cookie 那一整行，把它填进 JSON 的 cookie 字段再提交。",
+    method: "code",
+    async callback(code) {
+      const parsed = parseBrowserLoginCode(code)
+      if (!parsed) {
+        return {
+          type: "failed",
+          error: "没看懂粘贴的内容：请粘贴上一步控制台打印出的整段 JSON（含 tenantId 和 cookie 两个字段）。",
+        }
+      }
+      try {
+        await fetchCreditOverview(parsed.tenantId, parsed.cookie)
+      } catch (err) {
+        return {
+          type: "failed",
+          error: "Cookie 或租户 ID 未通过控制台验证：\n" + (err?.message || String(err)) + "\n请重新登录，按提示用 Network 面板里的完整 Cookie 再试。",
+        }
+      }
+      return {
+        type: "success",
+        key: apiKey,
+        metadata: {
+          consoleCookie: parsed.cookie,
+          tenantId: parsed.tenantId,
+          ...(parsed.email ? { email: parsed.email } : {}),
+        },
+      }
+    },
+  }
+}
+
 export default async function MaasPlugin(_input, _options) {
   return {
     config: async (cfg) => {
@@ -500,7 +576,7 @@ export default async function MaasPlugin(_input, _options) {
         },
         {
           type: "oauth",
-          label: "浏览器登录（自动获取 Cookie / 租户 ID）",
+          label: "浏览器登录（在当前电脑的浏览器打开）",
           prompts: [
             {
               type: "text",
@@ -509,7 +585,7 @@ export default async function MaasPlugin(_input, _options) {
               placeholder: "sk-...",
             },
           ],
-          authorize: browserLoginAuthorize,
+          authorize: clientBrowserLoginAuthorize,
         },
       ],
 
@@ -590,4 +666,6 @@ export const _internal = {
   waitForBrowserLogin,
   readBrowserCookie,
   browserLoginAuthorize,
+  parseBrowserLoginCode,
+  clientBrowserLoginAuthorize,
 }
