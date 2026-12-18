@@ -97,6 +97,11 @@ function openCdp(wsUrl) {
     try { ws = new WebSocket(wsUrl) } catch (err) { reject(err); return }
     const pending = new Map()
     let seq = 0
+    let closed = false
+    const failPending = (err) => {
+      for (const p of pending.values()) p.reject(err)
+      pending.clear()
+    }
     ws.addEventListener("message", (ev) => {
       let msg
       try { msg = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data)) } catch { return }
@@ -107,18 +112,27 @@ function openCdp(wsUrl) {
         else p.resolve(msg.result)
       }
     })
+    ws.addEventListener("close", () => {
+      closed = true
+      failPending(new Error("浏览器窗口已关闭（CDP 连接断开）"))
+    })
     ws.addEventListener("open", () => resolve({
       ws,
       send(method, params = {}) {
         return new Promise((res, rej) => {
+          if (closed) { rej(new Error("CDP 连接已关闭")); return }
           const id = ++seq
           pending.set(id, { resolve: res, reject: rej })
-          ws.send(JSON.stringify({ id, method, params }))
+          try { ws.send(JSON.stringify({ id, method, params })) } catch (err) { pending.delete(id); rej(err) }
         })
       },
       close() { try { ws.close() } catch {} },
     }))
-    ws.addEventListener("error", () => reject(new Error("CDP WebSocket 连接失败")))
+    ws.addEventListener("error", () => {
+      const err = new Error("CDP WebSocket 连接失败")
+      failPending(err)
+      reject(err)
+    })
   })
 }
 
