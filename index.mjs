@@ -15,7 +15,9 @@
  */
 
 import { spawn } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import { existsSync, mkdirSync } from "node:fs"
+import { createServer as createHttpServer } from "node:http"
 import { homedir, tmpdir } from "node:os"
 import { join as joinPath } from "node:path"
 import { createServer } from "node:net"
@@ -24,7 +26,8 @@ const PROVIDER = "dtmaas"
 const API_BASE = "https://maas-api.antdigital.com/v1"
 const OPENAI_MODELS_URL = "https://maas-api.antdigital.com/compatible-mode/v1/models"
 const CONSOLE_BASE = "https://maas.antdigital.com"
-const UA = "magpie-maas/0.1.0"
+const FREE_MODELS_URL = "https://maas.antdigital.com/api/v1/model-service/public/page-list"
+const UA = "magpie-maas/0.1.3"
 const TIMEOUT_MS = 20000
 
 const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMyZjZiZmYiLz48cGF0aCBkPSJNMTQgNDVWMTloN2wxMSAxNSAxMS0xNWg3djI2aC03VjMwTDMyIDQyIDIxIDMwdjE1eiIgZmlsbD0iI2ZmZiIvPjwvc3ZnPg=="
@@ -60,13 +63,15 @@ async function readJsonResponse(res) {
   return { text, json }
 }
 
-/** Anthropic-compatible model list: GET /v1/models (cursor paginated). */
+/** Anthropic-compatible model list: GET /v1/models (cursor paginated).
+ *  API 规定 limit 最大 100（传 200 会 HTTP 400 "limit must be between 1 and 100"），
+ *  否则会一直失败并只能退到信息更少的 compatible-mode 列表。 */
 async function fetchAnthropicModels(apiKey) {
   const out = []
   let afterId = ""
   for (let page = 0; page < 200; page++) {
     const u = new URL(API_BASE + "/models")
-    u.searchParams.set("limit", "200")
+    u.searchParams.set("limit", "100")
     if (afterId) u.searchParams.set("after_id", afterId)
     const res = await fetch(u, { headers: bearerHeaders(apiKey), signal: AbortSignal.timeout(TIMEOUT_MS) })
     const { text, json } = await readJsonResponse(res)
@@ -109,12 +114,48 @@ async function listModels(apiKey) {
   }
 }
 
+/**
+ * 从 DTMaaS 模型市场（公开接口）读取当前「免费」筛选的模型 id。
+ * 该接口与 /v1/models 不同：/v1/models 不返回价格/免费字段；
+ * 模型市场 API 的 ?free=true 返回「限时免费」的模型（目前 5 个，其中 4 个在 API 列表里）。
+ */
+async function fetchFreeModelNames() {
+  const names = new Set()
+  let total = null
+  for (let page = 1; page <= 20; page++) {
+    const u = new URL(FREE_MODELS_URL)
+    u.searchParams.set("free", "true")
+    u.searchParams.set("page", String(page))
+    u.searchParams.set("pageSize", "100")
+    const res = await fetch(u, { headers: { Accept: "application/json", "User-Agent": UA }, signal: AbortSignal.timeout(TIMEOUT_MS) })
+    const { text, json } = await readJsonResponse(res)
+    if (!res.ok) throw new Error(`DTMaaS 模型市场 HTTP ${res.status}: ${text.slice(0, 200)}`)
+    const items = json?.data?.items
+    if (!Array.isArray(items)) throw new Error("DTMaaS 模型市场返回格式异常")
+    for (const it of items) {
+      if (it && it.name) names.add(String(it.name).toLowerCase())
+    }
+    total = toNumber(json.data.total) ?? total
+    if (items.length < 100 || (total !== undefined && page * 100 >= total)) break
+  }
+  return names
+}
+
 /** Turn one upstream model record into an OpenCode/Magpie Model object. */
-function normalizeModel(m, prev) {
+function normalizeModel(m, prev, isFree = false) {
   if (!m || m.id == null) return null
   const id = String(m.id)
   const base = prev && typeof prev === "object" ? prev : {}
   const out = { ...base, id, name: m.display_name || m.name || base.name || id }
+
+  // Magpie 的模型元数据：free=true 才会在「免费」筛选里算免费；tag 是模型选择器里的小标签。
+  if (isFree) {
+    out.free = true
+    out.tag = "限时免费"
+  } else {
+    delete out.free
+    if (out.tag === "限时免费") delete out.tag
+  }
 
   const ctx = toNumber(m.max_input_tokens ?? m.context_length ?? m.context_window)
   const outMax = toNumber(m.max_tokens ?? m.max_output_tokens ?? m.max_output)
@@ -476,77 +517,151 @@ async function browserLoginAuthorize(inputs) {
   }
 }
 
-function parseBrowserLoginCode(raw) {
-  const text = String(raw || "").trim()
-  if (!text) return null
-  try {
-    const obj = JSON.parse(text)
-    if (obj && typeof obj === "object") {
-      const tenantId = String(obj.tenantId ?? obj.tenant_id ?? obj.userId ?? "").trim()
-      const cookie = String(obj.cookie ?? obj.consoleCookie ?? "").trim()
-      const email = String(obj.email ?? obj.userEmail ?? "").trim()
-      if (tenantId && cookie) return { tenantId, cookie, email }
+const CLIENT_LOGIN_RESULT_PORT = Number(process.env.MAGPIE_MAAS_RESULT_PORT || 17842)
+const pendingClientLogins = new Map()
+let clientLoginServer = null
+
+function publicLoginBase() {
+  return String(process.env.MAGPIE_PUBLIC_URL || "http://127.0.0.1:3425").replace(/\/+$/, "")
+}
+
+function loginStartHtml(state) {
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>正在打开专用无痕登录窗口…</title>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1220;color:#e5e7eb;font:15px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}.box{max-width:620px;padding:28px;border-radius:16px;background:#111827;border:1px solid #334155}h2{margin:0 0 10px;font-size:18px}p{margin:0 0 14px;color:#cbd5e1}button{padding:8px 14px;border:0;border-radius:8px;background:#38bdf8;color:#04121f;font-weight:600;cursor:pointer}</style></head>
+<body><div class="box"><h2>magpie-maas · 浏览器登录</h2><p id="st">正在启动专用无痕登录窗口…</p><button id="again">重试</button></div>
+<script>
+(function () {
+  var state = ${JSON.stringify(state)};
+  var st = document.getElementById("st");
+  function start() {
+    st.textContent = "正在启动专用无痕登录窗口…";
+    fetch("http://127.0.0.1:37841/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ state: state, report: location.origin + "/__maas_login/result" })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status));
+        st.textContent = "已打开专用无痕登录窗口。请在那个窗口里登录 maas.antdigital.com；登录成功后会自动读取 Cookie 并完成，不需要输入验证码。";
+      });
+    }).catch(function (e) {
+      st.textContent = "没有连上本机登录助手（127.0.0.1:37841）。请确认本机登录助手已启动，再点重试。( " + e.message + " )";
+    });
+  }
+  document.getElementById("again").addEventListener("click", start);
+  start();
+})();
+</script></body></html>`
+}
+
+function deliverClientLoginResult(data) {
+  const pending = pendingClientLogins.get(String(data?.state || ""))
+  if (!pending) return false
+  pending.resolve(data)
+  return true
+}
+
+function startClientLoginServer() {
+  if (clientLoginServer) return clientLoginServer
+  const server = createHttpServer((req, res) => {
+    const u = new URL(req.url || "/", "http://127.0.0.1")
+    if (req.method === "GET" && u.pathname === "/__maas_login/start") {
+      const state = u.searchParams.get("state") || ""
+      if (!pendingClientLogins.has(state)) {
+        res.writeHead(404, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" })
+        res.end("<h3>登录请求已过期，请回到 Magpie 重新点「浏览器登录」。</h3>")
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" })
+      res.end(loginStartHtml(state))
+      return
     }
-  } catch {}
-  // 容忍 1) "tenantId|cookie" 或 2) 两行：第一行 tenantId，第二行整行 cookie
-  if (text.includes("|")) {
-    const i = text.indexOf("|")
-    const tenantId = text.slice(0, i).trim()
-    const cookie = text.slice(i + 1).trim()
-    if (tenantId && cookie) return { tenantId, cookie, email: "" }
-  }
-  const lines = text.split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
-  if (lines.length >= 2 && lines[0].length <= 64 && !lines[0].includes("=")) {
-    return { tenantId: lines[0], cookie: lines.slice(1).join(" "), email: "" }
-  }
-  return null
+    if (req.method === "POST" && u.pathname === "/__maas_login/result") {
+      let body = ""
+      req.on("data", (chunk) => {
+        body += chunk
+        if (body.length > 131072) req.destroy()
+      })
+      req.on("end", () => {
+        let data
+        try { data = JSON.parse(body) } catch { data = null }
+        const ok = data ? deliverClientLoginResult(data) : false
+        res.writeHead(ok ? 200 : 404, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" })
+        res.end(JSON.stringify(ok ? { ok: true } : { ok: false, error: "unknown or expired login state" }))
+      })
+      return
+    }
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" })
+    res.end("not found")
+  })
+  server.on("error", (err) => {
+    console.error(`magpie-maas login result server: ${err.message}`)
+    if (clientLoginServer === server) clientLoginServer = null
+  })
+  server.listen(CLIENT_LOGIN_RESULT_PORT, "127.0.0.1", () => {
+    console.error(`magpie-maas login result server listening on 127.0.0.1:${CLIENT_LOGIN_RESULT_PORT}`)
+  })
+  server.unref?.()
+  clientLoginServer = server
+  return server
 }
 
 /**
- * 云端（或任何 Magpie 不在用户电脑上）的浏览器登录。
+ * 云端 Magpie 的浏览器登录：服务器不启动 Chrome。
  *
- * 不能用服务器上的 Chrome：服务器没有桌面浏览器，就算有也不是用户登录态。
- * 改为让 magpie 在「用户当前电脑的浏览器」里打开 DTMaaS 控制台（oauth 的 url 由
- * 客户端浏览器打开），用户登录后把控制台里的一小段 JSON（tenantId + Cookie）粘回来。
+ * Magpie 在用户当前电脑的浏览器打开本插件提供的 url（云端的 /__maas_login/start 页面），
+ * 该页面调用本机登录助手 127.0.0.1:37841/start。助手在用户电脑上打开一个专用无痕 Chrome/Edge
+ * （独立 user-data-dir + CDP），登录后自动读 localStorage(dtmaas_user_info) 和 Network.getCookies，
+ * 把结果 POST 回 /__maas_login/result。本函数等待结果并走原来的 credit overview 验证。
  */
 async function clientBrowserLoginAuthorize(inputs) {
   const apiKey = String(inputs?.apiKey || "").trim()
   if (!apiKey) throw new Error("请先填 DTMaaS API Key（和 API Key 登录同一个 Key）")
-  const snippet =
-    "const i=JSON.parse(localStorage.getItem('dtmaas_user_info')||'{}');" +
-    "copy(JSON.stringify({tenantId:i.tenantId||i.userId||'',email:i.email||'',cookie:document.cookie}))"
-
+  startClientLoginServer()
+  const state = randomBytes(16).toString("hex")
+  let resolveResult
+  const promise = new Promise((resolve) => { resolveResult = resolve })
+  pendingClientLogins.set(state, { resolve: resolveResult, promise })
+  const url = `${publicLoginBase()}/__maas_login/start?state=${state}`
   return {
-    url: `${CONSOLE_BASE}/console/token-plan`,
+    url,
     instructions:
-      "已在你当前电脑的浏览器打开 DTMaaS 控制台（不是在服务器上开浏览器）。登录后按 F12 打开开发者工具 → Console（控制台），粘贴下面这行回车，它会把结果复制到剪贴板；回到这里把整段 JSON 粘到输入框提交：\n" +
-      snippet + "\n" +
-      "如果提示 Cookie 不完整（HTTP 403）：F12 → Network → 刷新页面 → 点任一 maas.antdigital.com 的请求 → Headers → Request Headers → 复制 Cookie 那一整行，把它填进 JSON 的 cookie 字段再提交。",
-    method: "code",
-    async callback(code) {
-      const parsed = parseBrowserLoginCode(code)
-      if (!parsed) {
-        return {
-          type: "failed",
-          error: "没看懂粘贴的内容：请粘贴上一步控制台打印出的整段 JSON（含 tenantId 和 cookie 两个字段）。",
-        }
-      }
+      "已在你当前电脑打开一个专用无痕登录窗口。请在窗口里登录 maas.antdigital.com 控制台；登录成功后插件会自动读取 Cookie 和租户 ID 并完成，不需要输入验证码或粘贴 Cookie。",
+    method: "auto",
+    async callback(_code, opts = {}) {
+      const signal = opts?.signal
+      let onAbort
+      let timer
       try {
-        await fetchCreditOverview(parsed.tenantId, parsed.cookie)
-      } catch (err) {
-        return {
-          type: "failed",
-          error: "Cookie 或租户 ID 未通过控制台验证：\n" + (err?.message || String(err)) + "\n请重新登录，按提示用 Network 面板里的完整 Cookie 再试。",
+        if (signal?.aborted) return { type: "failed", error: "已取消浏览器登录" }
+        const result = await Promise.race([
+          promise,
+          new Promise((resolve) => { onAbort = () => resolve({ __aborted: true }); signal?.addEventListener("abort", onAbort, { once: true }) }),
+          new Promise((resolve) => { timer = setTimeout(() => resolve({ __timeout: true }), 300000); timer.unref?.() }),
+        ])
+        if (result.__aborted) return { type: "failed", error: "已取消浏览器登录" }
+        if (result.__timeout) return { type: "failed", error: "浏览器登录超时：请重新点「浏览器登录」" }
+        if (result.error) return { type: "failed", error: `浏览器登录失败：${result.error}` }
+        const tenantId = String(result.tenantId || "").trim()
+        const cookie = String(result.cookie || "").trim()
+        if (!tenantId || !cookie) return { type: "failed", error: "本机登录助手没有读到 tenantId 或控制台 Cookie，请重试" }
+        try {
+          await fetchCreditOverview(tenantId, cookie)
+        } catch (err) {
+          return { type: "failed", error: `控制台验证失败：${err?.message || String(err)}。请重新点「浏览器登录」再试。` }
         }
-      }
-      return {
-        type: "success",
-        key: apiKey,
-        metadata: {
-          consoleCookie: parsed.cookie,
-          tenantId: parsed.tenantId,
-          ...(parsed.email ? { email: parsed.email } : {}),
-        },
+        const email = String(result.email || "").trim()
+        return {
+          type: "success",
+          key: apiKey,
+          metadata: { consoleCookie: cookie, tenantId, ...(email ? { email } : {}) },
+        }
+      } finally {
+        pendingClientLogins.delete(state)
+        if (signal && onAbort) signal.removeEventListener("abort", onAbort)
+        if (timer) clearTimeout(timer)
       }
     },
   }
@@ -625,12 +740,18 @@ export default async function MaasPlugin(_input, _options) {
         const auth = ctx?.auth
         if (auth?.type !== "api") return provider?.models || {}
         try {
-          const list = await listModels(auth.key)
+          // 模型列表与「免费」标记并行拉取；免费接口失败时保留上一次的免费标记，不影响模型列表本身
+          const [list, freeNames] = await Promise.all([
+            listModels(auth.key),
+            fetchFreeModelNames().catch(() => null),
+          ])
           if (!list.length) return provider?.models || {}
           const prev = provider?.models || {}
           const out = {}
           for (const m of list) {
-            const obj = normalizeModel(m, prev[m.id])
+            const old = prev[m.id]
+            const isFree = freeNames ? freeNames.has(String(m.id).toLowerCase()) : Boolean(old?.free)
+            const obj = normalizeModel(m, old, isFree)
             if (obj) out[obj.id] = obj
           }
           return Object.keys(out).length ? out : (provider?.models || {})
@@ -650,8 +771,10 @@ export const _internal = {
   API_BASE,
   OPENAI_MODELS_URL,
   CONSOLE_BASE,
+  FREE_MODELS_URL,
   fetchAnthropicModels,
   fetchOpenAIModels,
+  fetchFreeModelNames,
   listModels,
   normalizeModel,
   usageFromOverview,
@@ -666,6 +789,14 @@ export const _internal = {
   waitForBrowserLogin,
   readBrowserCookie,
   browserLoginAuthorize,
-  parseBrowserLoginCode,
   clientBrowserLoginAuthorize,
+  CLIENT_LOGIN_RESULT_PORT,
+  deliverClientLoginResult,
+  loginStartHtml,
+  stopClientLoginServer() {
+    if (clientLoginServer) {
+      clientLoginServer.close()
+      clientLoginServer = null
+    }
+  },
 }

@@ -25,6 +25,9 @@ test("provider.models 走 Anthropic 兼容 /v1/models 并翻页、映射 limit/n
   globalThis.fetch = async (url, init) => {
     seen.push({ url: String(url), auth: init?.headers?.Authorization })
     const u = new URL(String(url))
+    if (u.pathname.includes("/model-service/public/page-list")) {
+      return jsonResponse({ success: true, data: { total: 1, items: [{ name: "m-one" }] } })
+    }
     if (!u.searchParams.get("after_id")) {
       return jsonResponse({
         data: [
@@ -53,9 +56,63 @@ test("provider.models 走 Anthropic 兼容 /v1/models 并翻页、映射 limit/n
     assert.equal(out["m-one"].limit.output, 8192)
     assert.equal(out["m-one"].release_date, "2026-08-01")
     assert.equal(out["m-two"].limit.context, 256000)
-    assert.equal(seen.length, 2)
-    assert.equal(seen[0].auth, "Bearer sk-test")
-    assert.match(seen[1].url, /after_id=m-one/)
+    const apiCalls = seen.filter((s) => s.url.includes("/v1/models"))
+    assert.equal(apiCalls.length, 2)
+    assert.equal(new URL(apiCalls[0].url).searchParams.get("limit"), "100")
+    assert.equal(apiCalls[0].auth, "Bearer sk-test")
+    assert.match(apiCalls[1].url, /after_id=m-one/)
+    assert.equal(out["m-one"].free, true)
+    assert.equal(out["m-one"].tag, "限时免费")
+    assert.equal(out["m-two"].free, undefined)
+    assert.equal(out["m-two"].tag, undefined)
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("fetchFreeModelNames 读模型市场 ?free=true，并在 provider.models 中给免费模型标 free/tag", async () => {
+  const orig = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (url) => {
+    seen.push(String(url))
+    if (String(url).includes("/model-service/public/page-list")) {
+      return jsonResponse({ success: true, data: { total: 2, items: [{ name: "free-model" }, { name: "LingDT-Decision-Fast-1.0" }] } })
+    }
+    return jsonResponse({ data: [
+      { id: "free-model", display_name: "Free Model", max_input_tokens: 1000, max_tokens: 100 },
+      { id: "paid-model", display_name: "Paid Model", max_input_tokens: 2000, max_tokens: 200 },
+    ], has_more: false })
+  }
+  try {
+    const names = await _internal.fetchFreeModelNames()
+    assert.deepEqual([...names].sort(), ["free-model", "lingdt-decision-fast-1.0"])
+    const freeUrl = new URL(seen.find((u) => u.includes("/model-service/public/page-list")))
+    assert.equal(freeUrl.searchParams.get("free"), "true")
+    assert.equal(freeUrl.searchParams.get("pageSize"), "100")
+
+    const hooks = await MaasPlugin({})
+    const out = await hooks.provider.models({ models: {} }, { auth: { type: "api", key: "sk-test" } })
+    assert.equal(out["free-model"].free, true)
+    assert.equal(out["free-model"].tag, "限时免费")
+    assert.equal(out["paid-model"].free, undefined)
+    assert.equal(out["paid-model"].tag, undefined)
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("免费接口失败时保留上次的免费标记，不影响模型列表刷新", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/model-service/public/page-list")) return jsonResponse({ error: "down" }, 500)
+    return jsonResponse({ data: [{ id: "free-model", display_name: "Free Model" }], has_more: false })
+  }
+  try {
+    const hooks = await MaasPlugin({})
+    const prev = { models: { "free-model": { id: "free-model", name: "Free Model", free: true, tag: "限时免费" } } }
+    const out = await hooks.provider.models(prev, { auth: { type: "api", key: "sk-test" } })
+    assert.equal(out["free-model"].free, true)
+    assert.equal(out["free-model"].tag, "限时免费")
   } finally {
     globalThis.fetch = orig
   }
@@ -171,23 +228,32 @@ test("_internal.usageFromOverview 支持没有 totalRemaining 时用 total-used 
   assert.equal(u.windows[0].used, 25)
 })
 
-test("clientBrowserLoginAuthorize: oauth 返回客户端浏览器可打开的 url，method=code，不启动服务器 Chrome", async () => {
+test("clientBrowserLoginAuthorize: oauth 返回 method=auto 的云端中转页面，不再让用户粘贴验证码", async () => {
   const hooks = await MaasPlugin({})
   const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
   assert.equal(typeof oauth.authorize, "function")
   assert.match(oauth.label, /当前电脑的浏览器/)
   const flow = await oauth.authorize({ apiKey: "sk-test" })
-  assert.equal(flow.method, "code")
-  assert.equal(flow.url, "https://maas.antdigital.com/console/token-plan")
-  assert.match(flow.instructions, /当前电脑的浏览器/)
-  assert.match(flow.instructions, /dtmaas_user_info/)
-  assert.equal(typeof flow.callback, "function")
+  try {
+    assert.equal(flow.method, "auto")
+    assert.match(flow.url, /\/__maas_login\/start\?state=[0-9a-f]{32}$/)
+    assert.match(flow.instructions, /无痕/)
+    assert.match(flow.instructions, /自动读取/)
+    assert.equal(typeof flow.callback, "function")
+    const state = new URL(flow.url).searchParams.get("state")
+    const page = await fetch(`http://127.0.0.1:${_internal.CLIENT_LOGIN_RESULT_PORT}/__maas_login/start?state=${state}`).then((r) => r.text())
+    assert.match(page, /127\.0\.0\.1:37841\/start/)
+    assert.match(page, /自动读取 Cookie/)
+  } finally {
+    _internal.stopClientLoginServer()
+  }
 })
 
-test("clientBrowserLoginAuthorize.callback: 粘贴 tenantId+cookie JSON → 验证控制台后保存 metadata", async () => {
+test("clientBrowserLoginAuthorize.callback: 等本机助手回传 tenantId+cookie → 验证控制台后自动保存 metadata", async () => {
   const orig = globalThis.fetch
   const seen = []
   globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith("http://127.0.0.1:")) return orig(url, init)
     seen.push({ url: String(url), cookie: init?.headers?.Cookie })
     return jsonResponse({ success: true, data: { totalRemainingCredit: 123 } })
   }
@@ -195,7 +261,15 @@ test("clientBrowserLoginAuthorize.callback: 粘贴 tenantId+cookie JSON → 验�
     const hooks = await MaasPlugin({})
     const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
     const flow = await oauth.authorize({ apiKey: "sk-test" })
-    const out = await flow.callback(JSON.stringify({ tenantId: "t-1", cookie: "sid=abc; x=1", email: "a@b.com" }))
+    const state = new URL(flow.url).searchParams.get("state")
+    const pending = flow.callback(undefined, { signal: new AbortController().signal })
+    const delivered = await fetch(`http://127.0.0.1:${_internal.CLIENT_LOGIN_RESULT_PORT}/__maas_login/result`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ state, tenantId: "t-1", cookie: "sid=abc; x=1", email: "a@b.com" }),
+    }).then((r) => r.json())
+    assert.equal(delivered.ok, true)
+    const out = await pending
     assert.equal(out.type, "success")
     assert.equal(out.key, "sk-test")
     assert.equal(out.metadata.tenantId, "t-1")
@@ -203,23 +277,33 @@ test("clientBrowserLoginAuthorize.callback: 粘贴 tenantId+cookie JSON → 验�
     assert.equal(out.metadata.email, "a@b.com")
     assert.match(seen[0].url, /\/tenants\/t-1\/credit\/plan\/overview$/)
     assert.equal(seen[0].cookie, "sid=abc; x=1")
+    const again = await fetch(`http://127.0.0.1:${_internal.CLIENT_LOGIN_RESULT_PORT}/__maas_login/result`, {
+      method: "POST",
+      body: JSON.stringify({ state, tenantId: "t-1", cookie: "x" }),
+    })
+    assert.equal(again.status, 404)
   } finally {
     globalThis.fetch = orig
+    _internal.stopClientLoginServer()
   }
 })
 
-test("clientBrowserLoginAuthorize.callback: 无 Cookie/非法粘贴返回 failed", async () => {
+test("clientBrowserLoginAuthorize.callback: 本机助手报错 / 未读到 Cookie 返回 failed", async () => {
   const hooks = await MaasPlugin({})
   const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
   const flow = await oauth.authorize({ apiKey: "sk-test" })
-  const out = await flow.callback("not-a-json")
+  const state = new URL(flow.url).searchParams.get("state")
+  const pending = flow.callback(undefined, { signal: new AbortController().signal })
+  _internal.deliverClientLoginResult({ state, error: "没有等到登录" })
+  const out = await pending
   assert.equal(out.type, "failed")
-  assert.match(out.error, /tenantId/)
+  assert.match(out.error, /浏览器登录失败/)
+  _internal.stopClientLoginServer()
 })
 
-test("_internal.parseBrowserLoginCode 支持 JSON / 竖线 / 两行格式", () => {
-  assert.deepEqual(_internal.parseBrowserLoginCode('{"tenantId":"t1","cookie":"a=b; c=d"}'), { tenantId: "t1", cookie: "a=b; c=d", email: "" })
-  assert.equal(_internal.parseBrowserLoginCode("t2|a=b; c=d").tenantId, "t2")
-  assert.equal(_internal.parseBrowserLoginCode("t3\nCookie: a=b; c=d").cookie, "Cookie: a=b; c=d")
-  assert.equal(_internal.parseBrowserLoginCode(""), null)
+test("loginStartHtml 不包含让用户手动输入验证码的输入框，而是调用本机助手", () => {
+  const html = _internal.loginStartHtml("a".repeat(32))
+  assert.match(html, /127\.0\.0\.1:37841\/start/)
+  assert.match(html, /不需要输入验证码/)
+  assert.doesNotMatch(html, /<input/)
 })

@@ -31,32 +31,68 @@
 在 [maas.antdigital.com](https://maas.antdigital.com) 控制台 → API Key 页面创建，形如 `sk-...`。
 保存后即可使用：`provider.models` 会自动拉取这个 Key 可访问的模型并刷新目录。
 
-### 2. 浏览器登录（用当前电脑的浏览器）— 用于「剩余积分」
+### 2. 浏览器登录（专用无痕窗口，自动获取 Cookie / 租户 ID）— 用于「剩余积分」
 
 `auth.usage` 的控制台接口是 Cookie 登录态（AntCloud IAM）。选「**浏览器登录（在当前电脑的浏览器打开）**」这个登录方式。
-在云端 Magpie 上也可用：**不会在服务器上找 Chrome**，而是由 Magpie 把 DTMaaS 控制台在**你当前电脑的浏览器**里打开。
+
+云端 Magpie 跑在 Linux 服务器上，不能也不该在服务器上启动 Chrome。流程是：
 
 1. 按提示填一次 DTMaaS API Key（和 API Key 登录用同一个 Key，成功后合并到同一个账号）。
-2. Magpie 在你当前电脑的浏览器打开 `https://maas.antdigital.com/console/token-plan`，在里面正常登录。
-3. 按 F12 打开开发者工具 → Console（控制台），粘贴下面这行并回车（它会把结果复制到剪贴板）：
+2. Magpie 在**你当前电脑的浏览器**打开插件提供的 `/__maas_login/start?state=…` 页面；
+   该页面调用本机的 **magpie-maas 登录助手**（`http://127.0.0.1:37841/start`）。
+3. 登录助手在你电脑上启动一个**全新的专用无痕 Chrome/Edge 窗口**
+   （`--incognito` + 临时 `--user-data-dir`，不共用平时浏览器登录态），打开
+   `https://maas.antdigital.com/console/token-plan`。
+4. 你在这个无痕窗口里正常登录。登录成功后助手通过 Chrome DevTools Protocol 自动读取：
+   - `Network.getCookies` → 控制台会话 Cookie（含 HttpOnly）
+   - `localStorage['dtmaas_user_info']` → `tenantId`（缺省回退 `userId`）
+5. 助手把 `{tenantId, cookie, email}` POST 回云端 Magpie 的 `/__maas_login/result`；插件的 `callback()`
+   用 `credit/plan/overview` 验证后写入账号 metadata（`consoleCookie` / `tenantId`），
+   `auth.usage` 马上显示 **Credits 剩余**。无痕窗口自动关闭，**不需要手输验证码或粘贴 Cookie**。
 
-   ```js
-   const i=JSON.parse(localStorage.getItem('dtmaas_user_info')||'{}');copy(JSON.stringify({tenantId:i.tenantId||i.userId||'',email:i.email||'',cookie:document.cookie}))
-   ```
+#### 本机登录助手
 
-4. 回到 Magpie 的登录框，把整段 JSON 粘进去提交。
-5. 插件会用 `tenantId` + Cookie 调一次 `credit/plan/overview` 验证，成功后写入账号 metadata（`consoleCookie` / `tenantId`），`auth.usage` 马上显示 **Credits 剩余**。
+在用户电脑上运行（Node 18+，Windows 上会自动找已安装的 Chrome/Edge）：
 
-> 若提示 HTTP 403（部分 HttpOnly Cookie 不在 `document.cookie` 里）：F12 → Network → 刷新页面 → 点任一
-> `maas.antdigital.com` 的请求 → Headers → Request Headers → 复制 `Cookie:` 的整行值，把它替换 JSON 的 `cookie` 字段后再提交。
+```powershell
+node client-helper/maas-login-helper.mjs
+```
+
+- 只监听 `127.0.0.1:37841`，不接受公网连接；CORS 只允许 Magpie 页面来源
+- 日志：`%TEMP%\magpie-maas-login-helper.log`
+- 可以加到 Windows 启动项（例如快捷方式放到 `shell:startup`）常驻；云端 Magpie 的登录页面
+  会自动连它，不需要手动刷新或粘贴任何内容
+
+#### 云端需要的配套
+
+- 环境变量 `MAGPIE_PUBLIC_URL=https://<你的域名>:<端口>`，插件用它生成 `/__maas_login/start?state=…` 链接
+- nginx 把 `/__maas_login/` 反代到插件在 `127.0.0.1:17842` 上开的登录中转服务（GET `/__maas_login/start`、POST `/__maas_login/result`）
+- `MAGPIE_MAAS_RESULT_PORT` 可改结果服务端口（默认 17842）
+- 若只是用模型，选「DTMaaS API Key」方式直接填 Key 即可；浏览器登录只是多显示 Credits 余额。
 
 登录后账号卡片会显示 **Credits 剩余**（`balance` 窗口，magpie 显示“剩余 N 积分”，路由按剩余数决定先后），
 下面还带「本月已消费 Credits」和每个生效套餐的明细（套餐名 / 已用 / 总量 / 到期日）。
 
-不登录浏览器也能正常用模型（API Key 方式），只是看不到积分。
+> 旧的 `browserLoginAuthorize`（本机 Chrome CDP 自动登录，无需助手）仍保留供本机 Magpie 使用，
+> 但云端页面的登录按钮走的是上面的客户端助手流程。
 
-> 本机 Magpie（和用户同一台电脑）仍保留了旧的 Chrome CDP 自动读取函数（`browserLoginAuthorize`），
-> 但页面上的登录按钮现在走的是上面这条「当前电脑浏览器」的流程，云服务器上没有 Chrome 也能用。
+## 免费模型标记
+
+`/v1/models` 本身不带价格/免费信息。插件在刷新模型列表时还会请求 DTMaaS 模型市场公开接口：
+
+```
+GET https://maas.antdigital.com/api/v1/model-service/public/page-list?free=true&page=1&pageSize=100
+```
+
+`data.items[].name` 是当前「限时免费」的模型 id。命中的模型在 Magpie 的模型元数据里写：
+
+- `free: true` → Magpie 的「免费」筛选/排序会把它当免费模型
+- `tag: "限时免费"` → 模型选择器里显示小标签
+
+免费接口失败时不会让整个模型列表失败，并保留上一次的免费标记；免费名单变化后下一次刷新会更新。
+
+> 另：`/v1/models` 的 `limit` 上限是 100（传 200 会 HTTP 400）。0.1.3 已改为 `limit=100`，
+> 所以能拿到官方模型列表里的 `display_name`、上下文长度和最大输出；之前只能回退到 compatible-mode 列表。
 
 ## 数据口径
 
