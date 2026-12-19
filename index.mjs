@@ -5,17 +5,22 @@
  *  - Models:   GET https://maas-api.antdigital.com/v1/models
  *              (Anthropic-compatible, cursor paginated: display_name / max_input_tokens / max_tokens)
  *              falls back to the OpenAI-compatible list /compatible-mode/v1/models.
- *  - Usage:    DTMaaS console credit plan overview, showing the remaining Credits
- *              (`/api/v1/tenants/{tenantId}/credit/plan/overview`).
- *              The console API is cookie authenticated. The 浏览器登录 oauth method opens a
- *              dedicated Chrome/Edge window, lets the user sign in, then reads the cookies and
- *              `dtmaas_user_info` (tenantId) from that browser via CDP automatically.
+ *  - Usage:    Two ways:
+ *              1. Official OpenAPI `antdigital.dtmaas.apikey.usage.query` (AK/SK HmacSHA1
+ *                 signed, endpoint openapi.antdigital.com) — per-model calls / tokens,
+ *                 no cookie needed. The account metadata keeps the service account
+ *                 AK/SK and the queried API Key ID (token-xxx).
+ *              2. DTMaaS console credit plan overview, showing the remaining Credits
+ *                 (`/api/v1/tenants/{tenantId}/credit/plan/overview`). The console API is
+ *                 cookie authenticated. The 浏览器登录 oauth method opens a dedicated
+ *                 Chrome/Edge window, lets the user sign in, then reads the cookies and
+ *                 `dtmaas_user_info` (tenantId) from that browser via CDP automatically.
  *
  * Provider id: dtmaas  →  model ids look like `dtmaas/qwen3.8-max`.
  */
 
 import { spawn } from "node:child_process"
-import { randomBytes } from "node:crypto"
+import { createHmac, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync } from "node:fs"
 import { createServer as createHttpServer } from "node:http"
 import { homedir, tmpdir } from "node:os"
@@ -27,6 +32,13 @@ const API_BASE = "https://maas-api.antdigital.com/v1"
 const OPENAI_MODELS_URL = "https://maas-api.antdigital.com/compatible-mode/v1/models"
 const CONSOLE_BASE = "https://maas.antdigital.com"
 const FREE_MODELS_URL = "https://maas.antdigital.com/api/v1/model-service/public/page-list"
+const OPENAPI_BASE = "https://openapi.antdigital.com"
+const OPENAPI_PATH = "/gateway.do"
+const OPENAPI_ACTION = "antdigital.dtmaas.apikey.usage.query"
+const OPENAPI_VERSION = "1.0"
+const OPENAPI_PRODUCT_INSTANCE_ID = "dtmaas-prod"
+const OPENAPI_USAGE_DAYS = 7
+const OPENAPI_USAGE_PAGE_SIZE = 20
 const UA = "magpie-maas/0.1.6"
 const TIMEOUT_MS = 20000
 
@@ -274,6 +286,290 @@ function usageFromOverview(d, tenantId) {
 function looksLikeConsoleSessionMissing(err) {
   const s = String(err?.message || "")
   return /HTTP 403|Forbidden|verifyUserSession|errorCode":10002/.test(s)
+}
+
+// ---------------------------------------------------------------------------
+// 官方 OpenAPI 用量查询（服务账号 AK/SK + HmacSHA1 签名）
+//
+// 文档：antdigital.dtmaas.apikey.usage.query
+//   POST https://openapi.antdigital.com/gateway.do
+//   鉴权：服务账号 AK/SK 请求签名（不是 MaaS API Key，也不是控制台 Cookie）
+//   参数：product_instance_id=dtmaas-prod、token_id=token-xxx（API Key ID）、
+//         start_time / end_time（带时区，5 分钟对齐，跨度 ≤ 90 天，最近 3 个月）
+//   返回：按模型汇总的 callCount / totalTokens / inputTokens / outputTokens / cacheTokens
+//         （不返回 Credits 或消费金额）
+// 签名算法与官方 Java SDK（antchain-util / tea）一致：
+//   1. query + body 字段按 key 字典序排序，用 AntchainUtils.urlEncode 编码后拼 a=b&c=d
+//   2. HmacSHA1(content, accessKeySecret) → Base64，作为 query 的 sign
+//   3. body 用 application/x-www-form-urlencoded 发送
+// ---------------------------------------------------------------------------
+
+function percentEncodeChar(ch) {
+  return "%" + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")
+}
+
+/** java.net.URLEncoder.encode(value, "UTF-8") */
+function javaUrlEncoderEncode(value) {
+  return encodeURIComponent(String(value))
+    .replace(/[!'()]/g, percentEncodeChar)
+    .replace(/~/g, "%7E")
+    .replace(/%20/g, "+")
+}
+
+/** com.antgroup.antchain.openapi.antchain.util.AntchainUtils.urlEncode */
+function antchainUrlEncode(value) {
+  return javaUrlEncoderEncode(value)
+    .replace(/\+/g, "%20")
+    .replace(/\*/g, "%2A")
+    .replace(/%7E/g, "~")
+}
+
+function openApiTimestamp(date = new Date()) {
+  return date.toISOString().replace(/\.\d{3}Z$/, "Z")
+}
+
+function formatOffsetDateTime(ms, offsetMinutes = 480) {
+  const d = new Date(ms + offsetMinutes * 60000)
+  const pad = (n) => String(n).padStart(2, "0")
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}+08:00`
+}
+
+/** Last N days ending at the latest completed 5-minute boundary (Beijing time). */
+function openApiUsageRange(now = new Date(), days = OPENAPI_USAGE_DAYS) {
+  const FIVE_MIN_MS = 5 * 60 * 1000
+  const endMs = Math.floor(now.getTime() / FIVE_MIN_MS) * FIVE_MIN_MS
+  const startMs = endMs - days * 24 * 60 * 60 * 1000
+  return {
+    startTime: formatOffsetDateTime(startMs),
+    endTime: formatOffsetDateTime(endMs),
+    startMs,
+    endMs,
+  }
+}
+
+function buildOpenApiUsageRequest({
+  accessKeyId,
+  accessKeySecret,
+  tokenId,
+  startTime,
+  endTime,
+  pageNum = 1,
+  pageSize = OPENAPI_USAGE_PAGE_SIZE,
+  sortBy = "callCount",
+  sortOrder = "desc",
+  now = new Date(),
+  reqMsgId,
+  productInstanceId = OPENAPI_PRODUCT_INSTANCE_ID,
+}) {
+  if (!accessKeyId || !accessKeySecret) throw new Error("缺少服务账号 AccessKey ID / AccessKey Secret")
+  if (!tokenId) throw new Error("缺少要查询的 API Key ID（token-xxx）")
+  if (!startTime || !endTime) throw new Error("缺少查询时间范围")
+  const query = {
+    method: OPENAPI_ACTION,
+    version: OPENAPI_VERSION,
+    sign_type: "HmacSHA1",
+    req_time: openApiTimestamp(now),
+    req_msg_id: reqMsgId || randomBytes(16).toString("hex"),
+    access_key: accessKeyId,
+    base_sdk_version: "TeaSDK-2.0",
+    sdk_version: "1.0.0",
+    _prod_code: "DTMAAS",
+    _prod_channel: "default",
+  }
+  const body = {
+    product_instance_id: productInstanceId,
+    token_id: tokenId,
+    start_time: startTime,
+    end_time: endTime,
+    sort_by: sortBy,
+    sort_order: sortOrder,
+    page_num: pageNum,
+    page_size: pageSize,
+  }
+  // Common.query skips empty values; keep the signed map and the form body in step.
+  const fields = Object.entries(body).filter(([, v]) => v !== undefined && v !== null && v !== "")
+  const signedParams = { ...query }
+  for (const [k, v] of fields) signedParams[k] = String(v)
+  const content = Object.keys(signedParams)
+    .sort()
+    .map((k) => `${antchainUrlEncode(k)}=${antchainUrlEncode(signedParams[k])}`)
+    .join("&")
+  const sign = createHmac("sha1", accessKeySecret).update(content, "utf8").digest("base64")
+  const allQuery = { ...query, sign }
+  const queryString = Object.keys(allQuery)
+    .map((k) => `${javaUrlEncoderEncode(k)}=${javaUrlEncoderEncode(allQuery[k])}`)
+    .join("&")
+  const formBody = fields
+    .map(([k, v]) => `${javaUrlEncoderEncode(k)}=${javaUrlEncoderEncode(String(v))}`)
+    .join("&")
+  return {
+    url: `${OPENAPI_BASE}${OPENAPI_PATH}?${queryString}`,
+    body: formBody,
+    content,
+    sign,
+  }
+}
+
+function normalizeOpenApiUsageItem(it) {
+  const modelId = String(it?.model_id ?? it?.modelId ?? "").trim()
+  return {
+    modelId,
+    callCount: toNumber(it?.call_count ?? it?.callCount),
+    totalTokens: toNumber(it?.total_tokens ?? it?.totalTokens),
+    inputTokens: toNumber(it?.input_tokens ?? it?.inputTokens),
+    outputTokens: toNumber(it?.output_tokens ?? it?.outputTokens),
+    cacheTokens: toNumber(it?.cache_tokens ?? it?.cacheTokens),
+  }
+}
+
+async function fetchOpenApiUsage(opts, fetchImpl = fetch) {
+  const req = buildOpenApiUsageRequest(opts)
+  const res = await fetchImpl(req.url, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/x-www-form-urlencoded",
+      "User-Agent": UA,
+    },
+    body: req.body,
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  })
+  const { text, json } = await readJsonResponse(res)
+  const resp = json?.response
+  if (!res.ok) {
+    const msg = resp?.result_msg || json?.error?.message || text.slice(0, 200)
+    throw new Error(`DTMaaS OpenAPI HTTP ${res.status}${msg ? ": " + msg : ""}`)
+  }
+  if (!resp || typeof resp !== "object") {
+    const msg = json?.error?.message || text.slice(0, 200)
+    throw new Error(`DTMaaS OpenAPI 返回格式异常${msg ? ": " + msg : ""}`)
+  }
+  const code = String(resp.result_code ?? resp.resultCode ?? "")
+  if (code.toLowerCase() !== "ok") {
+    const msg = resp.result_msg ?? resp.resultMsg ?? ""
+    const reqId = resp.req_msg_id ?? resp.reqMsgId ?? ""
+    throw new Error(`DTMaaS OpenAPI ${code || "ERROR"}${msg ? ": " + msg : ""}${reqId ? ` (req_msg_id=${reqId})` : ""}`)
+  }
+  const usages = Array.isArray(resp.usages) ? resp.usages.map(normalizeOpenApiUsageItem) : []
+  return {
+    total: toNumber(resp.total) ?? usages.length,
+    sortBy: String(resp.sort_by ?? resp.sortBy ?? ""),
+    sortOrder: String(resp.sort_order ?? resp.sortOrder ?? ""),
+    usages,
+  }
+}
+
+async function fetchOpenApiUsageAll(opts, fetchImpl = fetch) {
+  const usages = []
+  let total = 0
+  const pageSize = opts.pageSize || OPENAPI_USAGE_PAGE_SIZE
+  for (let pageNum = 1; pageNum <= 50; pageNum++) {
+    const r = await fetchOpenApiUsage({ ...opts, pageNum, pageSize }, fetchImpl)
+    total = r.total
+    usages.push(...r.usages)
+    if (!r.usages.length || usages.length >= r.total) break
+  }
+  return { total: total || usages.length, usages }
+}
+
+function fmtInt(n) {
+  const x = toNumber(n)
+  if (x === undefined) return "-"
+  return Math.round(x).toLocaleString("en-US")
+}
+
+/** Official OpenAPI usage result → Magpie auth.usage windows. */
+function usageFromOpenApi(result, meta = {}) {
+  const usages = Array.isArray(result?.usages) ? result.usages.filter((u) => u && typeof u === "object") : []
+  const sumOf = (key) => {
+    let sum = 0
+    let any = false
+    for (const u of usages) {
+      const v = toNumber(u[key])
+      if (v !== undefined) {
+        sum += v
+        any = true
+      }
+    }
+    return any ? sum : undefined
+  }
+  const totalTokens = sumOf("totalTokens")
+  const totalCalls = sumOf("callCount")
+  const inputTokens = sumOf("inputTokens")
+  const outputTokens = sumOf("outputTokens")
+  const cacheTokens = sumOf("cacheTokens")
+  const days = meta.days ?? OPENAPI_USAGE_DAYS
+
+  const summary = []
+  if (totalTokens !== undefined) summary.push(`${fmtInt(totalTokens)} tokens`)
+  if (totalCalls !== undefined) summary.push(`${fmtInt(totalCalls)} 次调用`)
+  const windows = [
+    {
+      name: `近 ${days} 天 Token 用量`,
+      display: summary.join(" · ") || "暂无数据",
+      text: true,
+    },
+  ]
+
+  const detail = []
+  if (inputTokens !== undefined) detail.push(`输入 ${fmtInt(inputTokens)}`)
+  if (outputTokens !== undefined) detail.push(`输出 ${fmtInt(outputTokens)}`)
+  if (cacheTokens !== undefined) detail.push(`缓存 ${fmtInt(cacheTokens)}`)
+  if (detail.length) {
+    windows.push({ name: "Token 明细", display: detail.join(" / "), text: true, aside: true })
+  }
+
+  const TOP_MODELS = 3
+  const sorted = usages
+    .filter((u) => u.modelId)
+    .slice()
+    .sort((a, b) => (toNumber(b.totalTokens) ?? 0) - (toNumber(a.totalTokens) ?? 0) || (toNumber(b.callCount) ?? 0) - (toNumber(a.callCount) ?? 0))
+  for (const m of sorted.slice(0, TOP_MODELS)) {
+    const parts = []
+    if (m.totalTokens !== undefined) parts.push(`${fmtInt(m.totalTokens)} tokens`)
+    if (m.callCount !== undefined) parts.push(`${fmtInt(m.callCount)} 次`)
+    windows.push({ name: m.modelId, display: parts.join(" · ") || "-", text: true, aside: true })
+  }
+  if (sorted.length > TOP_MODELS) {
+    windows.push({ name: "其它模型", display: `另有 ${sorted.length - TOP_MODELS} 个模型`, text: true, aside: true })
+  }
+
+  const out = { windows }
+  if (meta.tokenId) out.user = String(meta.tokenId)
+  return out
+}
+
+async function openApiUsageAuthorize(inputs) {
+  const apiKey = String(inputs?.apiKey || "").trim()
+  const accessKeyId = String(inputs?.accessKeyId || "").trim()
+  const accessKeySecret = String(inputs?.accessKeySecret || "").trim()
+  const tokenId = String(inputs?.tokenId || "").trim()
+  if (!apiKey) return { type: "failed", error: "请先填 DTMaaS API Key（用于模型调用，sk-...）" }
+  if (!accessKeyId || !accessKeySecret) return { type: "failed", error: "请填服务账号 AccessKey ID 和 AccessKey Secret（AK/SK）" }
+  if (!tokenId) return { type: "failed", error: "请填要查询用量的 API Key ID（token-xxx）" }
+  try {
+    const range = openApiUsageRange()
+    await fetchOpenApiUsage({
+      accessKeyId,
+      accessKeySecret,
+      tokenId,
+      startTime: range.startTime,
+      endTime: range.endTime,
+      pageNum: 1,
+      pageSize: 1,
+    })
+  } catch (err) {
+    return { type: "failed", error: `AK/SK 验证失败：${err?.message || String(err)}` }
+  }
+  return {
+    type: "success",
+    key: apiKey,
+    metadata: {
+      openApiAccessKeyId: accessKeyId,
+      openApiAccessKeySecret: accessKeySecret,
+      openApiTokenId: tokenId,
+    },
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -711,7 +1007,50 @@ export default async function MaasPlugin(_input, _options) {
           ],
           authorize: clientBrowserLoginAuthorize,
         },
+        {
+          type: "api",
+          label: "官方 OpenAPI 用量查询（服务账号 AK/SK）",
+          prompts: [
+            {
+              type: "text",
+              key: "apiKey",
+              message: "DTMaaS API Key（用于模型调用，sk-...）",
+              placeholder: "sk-...",
+            },
+            {
+              type: "text",
+              key: "accessKeyId",
+              message: "服务账号 AccessKey ID（AK，蚂蚁数科管理控制台 › 账号管理 › 服务账号）",
+              placeholder: "LTAI...",
+            },
+            {
+              type: "password",
+              key: "accessKeySecret",
+              message: "服务账号 AccessKey Secret（SK）",
+              placeholder: "AccessKey Secret",
+            },
+            {
+              type: "text",
+              key: "tokenId",
+              message: "要查询用量的 API Key ID（token-xxx，在控制台 API Key 页面查看；不是 API Key 明文）",
+              placeholder: "token-...",
+            },
+          ],
+          authorize: openApiUsageAuthorize,
+        },
       ],
+
+      // 同一个 DTMaaS API Key / tokenId 视为同一账号（按 Key 登录与 AK/SK 登录可合并）
+      same(a, b) {
+        try {
+          if (!a || !b) return undefined
+          if (a.type === "api" && b.type === "api" && a.key && b.key && a.key === b.key) return true
+          const ta = a.metadata?.openApiTokenId
+          const tb = b.metadata?.openApiTokenId
+          if (ta && tb && ta === tb) return true
+        } catch {}
+        return undefined
+      },
 
       async loader(getAuth) {
         const auth = await getAuth()
@@ -723,23 +1062,61 @@ export default async function MaasPlugin(_input, _options) {
         const auth = await getAuth()
         if (auth?.type !== "api") return { windows: [] }
         const md = auth.metadata || {}
+        const accessKeyId = String(md.openApiAccessKeyId || md.accessKeyId || "").trim()
+        const accessKeySecret = String(md.openApiAccessKeySecret || md.accessKeySecret || "").trim()
+        const tokenId = String(md.openApiTokenId || md.tokenId || "").trim()
         const cookie = String(md.consoleCookie || md.cookie || "").trim()
         const tenantId = String(md.tenantId || "").trim()
-        if (!cookie || !tenantId) {
+        const hasOpenApi = Boolean(accessKeyId && accessKeySecret && tokenId)
+        const hasConsole = Boolean(cookie && tenantId)
+        if (!hasOpenApi && !hasConsole) {
           return {
             windows: [],
-            error: "还没有控制台会话：点「浏览器登录（自动获取 Cookie / 租户 ID）」授权一次，就能读剩余积分",
+            error: "还没有用量查询凭证：点「官方 OpenAPI 用量查询（服务账号 AK/SK）」填 AK/SK 和 tokenId，或点「浏览器登录」获取控制台会话（Credits）",
           }
         }
-        try {
-          const d = await fetchCreditOverview(tenantId, cookie)
-          return usageFromOverview(d, tenantId)
-        } catch (err) {
-          const msg = looksLikeConsoleSessionMissing(err)
-            ? "控制台 Cookie 已失效或没有权限（HTTP 403）"
-            : `剩余积分读取失败：${err.message}`
-          return { windows: [], error: msg }
+        const errors = []
+        let consoleResult = null
+        let openApiResult = null
+        if (hasConsole) {
+          try {
+            const d = await fetchCreditOverview(tenantId, cookie)
+            consoleResult = usageFromOverview(d, tenantId)
+          } catch (err) {
+            errors.push(
+              looksLikeConsoleSessionMissing(err)
+                ? "控制台 Cookie 已失效或没有权限（HTTP 403）"
+                : `剩余积分读取失败：${err.message}`,
+            )
+          }
         }
+        if (hasOpenApi) {
+          try {
+            const range = openApiUsageRange()
+            const result = await fetchOpenApiUsageAll({
+              accessKeyId,
+              accessKeySecret,
+              tokenId,
+              startTime: range.startTime,
+              endTime: range.endTime,
+            })
+            openApiResult = usageFromOpenApi(result, { tokenId, days: OPENAPI_USAGE_DAYS })
+          } catch (err) {
+            errors.push(`官方 OpenAPI 用量读取失败：${err?.message || String(err)}`)
+          }
+        }
+        if (!consoleResult && !openApiResult) {
+          return { windows: [], error: errors.join("；") || "用量读取失败" }
+        }
+        const windows = [...(consoleResult?.windows || []), ...(openApiResult?.windows || [])]
+        if (errors.length) {
+          windows.push({ name: "用量查询提示", display: errors.join("；"), text: true, aside: true })
+        }
+        const out = { windows }
+        const user = consoleResult?.user || openApiResult?.user
+        if (user) out.user = String(user)
+        if (consoleResult?.plan) out.plan = consoleResult.plan
+        return out
       },
     },
 
@@ -781,6 +1158,10 @@ export const _internal = {
   OPENAI_MODELS_URL,
   CONSOLE_BASE,
   FREE_MODELS_URL,
+  OPENAPI_BASE,
+  OPENAPI_ACTION,
+  OPENAPI_PRODUCT_INSTANCE_ID,
+  OPENAPI_USAGE_DAYS,
   fetchAnthropicModels,
   fetchOpenAIModels,
   fetchFreeModelNames,
@@ -789,6 +1170,15 @@ export const _internal = {
   usageFromOverview,
   fetchCreditOverview,
   unwrapConsole,
+  javaUrlEncoderEncode,
+  antchainUrlEncode,
+  openApiTimestamp,
+  openApiUsageRange,
+  buildOpenApiUsageRequest,
+  fetchOpenApiUsage,
+  fetchOpenApiUsageAll,
+  usageFromOpenApi,
+  openApiUsageAuthorize,
   findBrowser,
   getFreePort,
   openCdp,

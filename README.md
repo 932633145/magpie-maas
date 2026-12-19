@@ -12,6 +12,7 @@
 |---|---|
 | API Key 登录 | 在 maas.antdigital.com 控制台「API Key」页面创建的 MaaS API Key |
 | **模型列表自动获取** | `provider.models` 实时调用 `GET https://maas-api.antdigital.com/v1/models`（Anthropic 兼容，支持游标分页 `after_id`）→ 自动映射 `display_name`、`max_input_tokens`、`max_tokens`、`created_at`；该接口不可用时回退 `GET https://maas-api.antdigital.com/compatible-mode/v1/models`（OpenAI 兼容，一次返回全量） |
+| **官方 OpenAPI 用量查询（AK/SK）** | `auth.usage` 调用官方接口 `antdigital.dtmaas.apikey.usage.query`（`POST https://openapi.antdigital.com/gateway.do`，服务账号 AK/SK HmacSHA1 签名），查询指定 `token-xxx` 最近 7 天内按模型汇总的调用次数和 Token 用量；不需要浏览器 Cookie，但接口不返回 Credits 或消费金额 |
 | **剩余积分（Credits）** | `auth.usage` 调用 DTMaaS 控制台 `GET /api/v1/tenants/{tenantId}/credit/plan/overview`，返回总 Credits、剩余 Credits（`balance` 窗口，路由按它走）、本月已消费，以及每个生效套餐的已用/剩余 |
 | 失败保护 | 模型列表全部失败时 `magpie.fellBack`，保留上一次的列表并注明原因；控制台 Cookie 失效（403）时给出提示，不把账号标记为失效 |
 
@@ -24,7 +25,7 @@
 
 或把本目录路径给 `plugin add`。装好后到 Magpie「模型 → 供应商」能看到「蚂蚁数科 DTMaaS」，点登录。
 
-## 登录（两种方式）
+## 登录（三种方式）
 
 ### 1. DTMaaS API Key
 
@@ -81,6 +82,34 @@ node client-helper/maas-login-helper.mjs
 > 旧的 `browserLoginAuthorize`（本机 Chrome CDP 自动登录，无需助手）仍保留供本机 Magpie 使用，
 > 但云端页面的登录按钮走的是上面的客户端助手流程。
 
+### 3. 官方 OpenAPI 用量查询（服务账号 AK/SK）— 不依赖浏览器 Cookie
+
+控制台 Cookie 会过期，且控制台接口不是公开 API；如果需要更稳定的用量查询，可以改用官方 OpenAPI
+`antdigital.dtmaas.apikey.usage.query`。它使用**服务账号 AK/SK 请求签名**，只需要在首次登录时填一次：
+
+1. 在蚂蚁数科管理控制台创建服务账号，授予 DTMaaS OpenAPI 权限，获取 AccessKey ID / AccessKey Secret（AK/SK）。
+   （参考文档「platform-api/get-ak-sk」）
+2. 在 DTMaaS 控制台 API Key 页面找到要查询的 API Key 的 **ID**（`token-xxx` 格式，不是 `sk-` 开头的 Key 明文）。
+3. 在 Magpie 里选「**官方 OpenAPI 用量查询（服务账号 AK/SK）**」，按提示填：
+   - DTMaaS API Key（用于模型调用，和 API Key 登录用同一个 Key）
+   - 服务账号 AccessKey ID / AccessKey Secret
+   - 要查询用量的 API Key ID（`token-xxx`）
+
+插件会用你填的 AK/SK 请求最近 7 天（按完整 5 分钟区间对齐）的用量做一次验证，成功后把 AK/SK 和 `tokenId`
+保存在当前账号的 metadata（`openApiAccessKeyId` / `openApiAccessKeySecret` / `openApiTokenId`），
+之后 `auth.usage` 直接调用官方接口，不再需要控制台 Cookie。
+
+- 返回内容：按模型汇总的 `callCount`、`totalTokens`、`inputTokens`、`outputTokens`、`cacheTokens`。
+  Magpie 用量面板显示「近 7 天 Token 用量」、Token 明细和 Top 3 模型；其它模型合并显示数量。
+- 限制：官方接口**不返回 Credits 或消费金额**；Credits 余额仍需要「浏览器登录」查控制台接口。
+  官方接口还要求：时间带时区、跨度不超过 90 天、查询开始时间在最近 3 个月内、时间按完整 5 分钟对齐；
+  新产生的用量有汇总延迟。
+- 安全提示：AccessKey Secret 等同服务账号凭证，只保存在本机 `~/.config/magpie/plugin-auth.json`（权限 600），
+  不要提交到代码仓库或日志。若怀疑泄露，请在管理控制台轮换/删除 AccessKey。
+
+> 如果账号 metadata 里同时存在控制台 Cookie 和 AK/SK，`auth.usage` 会合并两者的结果；
+> 某一种读取失败不会影响另一种。
+
 ## 免费模型标记
 
 `/v1/models` 本身不带价格/免费信息。插件在刷新模型列表时还会请求 DTMaaS 模型市场公开接口：
@@ -108,6 +137,9 @@ GET https://maas.antdigital.com/api/v1/model-service/public/page-list?free=true&
   （如 `2000 - 1999.9913 = 0.0087`），显示 `1,999.99 / 2,000 credits`，并给出百分比。
 - 到期：有 `expireTime` 用它，否则用 `expireDays` 按当前时间换算 `resetsAt`。
 - 其它：`totalConsumedCredit`；Magpie 读 quota 本身会按需刷新（约 1 分钟内缓存，可在 Usage 页点刷新/`magpie quota refresh dtmaas` 强制重读）。
+
+- 官方 OpenAPI 用量查询窗口固定为最近 7 天（`OPENAPI_USAGE_DAYS`），结束时间取当前已完成的 5 分钟边界；
+  `tokenId` 是 API Key ID（`token-xxx`），不是 API Key 明文。
 
 ## 开发 / 测试
 

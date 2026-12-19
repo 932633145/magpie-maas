@@ -336,3 +336,299 @@ test("loginStartHtml 不包含让用户手动输入验证码的输入框，而�
   assert.match(html, /不需要输入验证码/)
   assert.doesNotMatch(html, /<input/)
 })
+
+// ---------------------------------------------------------------------------
+// 方案 B：官方 OpenAPI 用量查询（AK/SK HmacSHA1 签名）
+// ---------------------------------------------------------------------------
+
+test("OpenAPI 签名与官方 Java SDK 的 URL 编码 / 字典序 / HmacSHA1 一致", () => {
+  const { buildOpenApiUsageRequest, javaUrlEncoderEncode, antchainUrlEncode } = _internal
+  assert.equal(javaUrlEncoderEncode("a b*c~d+08:00"), "a+b*c%7Ed%2B08%3A00")
+  assert.equal(antchainUrlEncode("a b*c~d+08:00"), "a%20b%2Ac~d%2B08%3A00")
+
+  const req = buildOpenApiUsageRequest({
+    accessKeyId: "LTAI_dummy_access_key",
+    accessKeySecret: "dummy_secret_key",
+    tokenId: "token-1234567890",
+    startTime: "2026-12-12T00:00:00+08:00",
+    endTime: "2026-12-19T00:00:00+08:00",
+    pageNum: 1,
+    pageSize: 20,
+    now: new Date("2026-12-19T04:00:00Z"),
+    reqMsgId: "e033269a7db64e1f8ba516c70059e206",
+  })
+  assert.equal(
+    req.content,
+    "_prod_channel=default&_prod_code=DTMAAS&access_key=LTAI_dummy_access_key&base_sdk_version=TeaSDK-2.0&end_time=2026-12-19T00%3A00%3A00%2B08%3A00&method=antdigital.dtmaas.apikey.usage.query&page_num=1&page_size=20&product_instance_id=dtmaas-prod&req_msg_id=e033269a7db64e1f8ba516c70059e206&req_time=2026-12-19T04%3A00%3A00Z&sdk_version=1.0.0&sign_type=HmacSHA1&sort_by=callCount&sort_order=desc&start_time=2026-12-12T00%3A00%3A00%2B08%3A00&token_id=token-1234567890&version=1.0",
+  )
+  assert.equal(req.sign, "nwmMi7y0lCd866A+lYz/mcBc14A=")
+  const u = new URL(req.url)
+  assert.equal(u.origin + u.pathname, "https://openapi.antdigital.com/gateway.do")
+  assert.equal(u.searchParams.get("method"), "antdigital.dtmaas.apikey.usage.query")
+  assert.equal(u.searchParams.get("sign_type"), "HmacSHA1")
+  assert.equal(u.searchParams.get("access_key"), "LTAI_dummy_access_key")
+  assert.equal(u.searchParams.get("sign"), req.sign)
+  assert.match(req.body, /product_instance_id=dtmaas-prod/)
+  assert.match(req.body, /token_id=token-1234567890/)
+  assert.match(req.body, /start_time=2026-12-12T00%3A00%3A00%2B08%3A00/)
+})
+
+test("openApiUsageRange 对齐到完整的 5 分钟边界并使用 +08:00", () => {
+  const r = _internal.openApiUsageRange(new Date("2026-12-19T04:03:21Z"))
+  assert.equal(r.endTime, "2026-12-19T12:00:00+08:00")
+  assert.equal(r.startTime, "2026-12-12T12:00:00+08:00")
+  const r2 = _internal.openApiUsageRange(new Date("2026-12-19T04:07:59Z"))
+  assert.equal(r2.endTime, "2026-12-19T12:05:00+08:00")
+})
+
+test("fetchOpenApiUsage 发 POST form 请求并解析 snake_case 响应", async () => {
+  const orig = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), init })
+    return jsonResponse({
+      response: {
+        result_code: "OK",
+        result_msg: "Success",
+        req_msg_id: "rid-1",
+        total: 1,
+        sort_by: "callCount",
+        sort_order: "desc",
+        usages: [
+          { model_id: "qwen3.8", call_count: 128, total_tokens: 12000, input_tokens: 8000, output_tokens: 3000, cache_tokens: 1000 },
+        ],
+      },
+      sign: "ignored",
+    })
+  }
+  try {
+    const r = await _internal.fetchOpenApiUsage({
+      accessKeyId: "ak",
+      accessKeySecret: "sk",
+      tokenId: "token-1",
+      startTime: "2026-12-12T00:00:00+08:00",
+      endTime: "2026-12-19T00:00:00+08:00",
+    })
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].init.method, "POST")
+    assert.equal(seen[0].init.headers["Content-Type"], "application/x-www-form-urlencoded")
+    assert.match(seen[0].url, /^https:\/\/openapi\.antdigital\.com\/gateway\.do\?/)
+    assert.equal(r.total, 1)
+    assert.deepEqual(r.usages[0], {
+      modelId: "qwen3.8",
+      callCount: 128,
+      totalTokens: 12000,
+      inputTokens: 8000,
+      outputTokens: 3000,
+      cacheTokens: 1000,
+    })
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("fetchOpenApiUsage 把网关 result_code 错误转成可读异常（含 req_msg_id）", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = async () =>
+    jsonResponse({ response: { result_msg: "Invalid access key", req_msg_id: "rid-x", result_code: "INVALID_ACCESS_KEY" } })
+  try {
+    await assert.rejects(
+      () => _internal.fetchOpenApiUsage({
+        accessKeyId: "ak",
+        accessKeySecret: "sk",
+        tokenId: "token-1",
+        startTime: "2026-12-12T00:00:00+08:00",
+        endTime: "2026-12-19T00:00:00+08:00",
+      }),
+      (err) => /INVALID_ACCESS_KEY/.test(err.message) && /Invalid access key/.test(err.message) && /rid-x/.test(err.message),
+    )
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("fetchOpenApiUsageAll 翻页直到覆盖 total", async () => {
+  const orig = globalThis.fetch
+  const pages = []
+  globalThis.fetch = async (url, init) => {
+    const body = new URLSearchParams(init.body)
+    const pageNum = Number(body.get("page_num"))
+    pages.push(pageNum)
+    if (pageNum === 1) {
+      return jsonResponse({
+        response: {
+          result_code: "OK",
+          total: 3,
+          usages: [
+            { model_id: "m1", call_count: 2, total_tokens: 100 },
+            { model_id: "m2", call_count: 1, total_tokens: 50 },
+          ],
+        },
+      })
+    }
+    return jsonResponse({
+      response: { result_code: "OK", total: 3, usages: [{ model_id: "m3", call_count: 5, total_tokens: 500 }] },
+    })
+  }
+  try {
+    const r = await _internal.fetchOpenApiUsageAll({
+      accessKeyId: "ak",
+      accessKeySecret: "sk",
+      tokenId: "token-1",
+      startTime: "2026-12-12T00:00:00+08:00",
+      endTime: "2026-12-19T00:00:00+08:00",
+    })
+    assert.deepEqual(pages, [1, 2])
+    assert.equal(r.total, 3)
+    assert.deepEqual(r.usages.map((u) => u.modelId), ["m1", "m2", "m3"])
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("usageFromOpenApi 汇总 tokens / 调用次数 / 明细 / Top 模型", () => {
+  const u = _internal.usageFromOpenApi({
+    usages: [
+      { modelId: "m1", callCount: 10, totalTokens: 1000, inputTokens: 600, outputTokens: 300, cacheTokens: 100 },
+      { modelId: "m2", callCount: 5, totalTokens: 4000, inputTokens: 3000, outputTokens: 500, cacheTokens: 500 },
+      { modelId: "m3", callCount: 1, totalTokens: 10 },
+    ],
+  }, { tokenId: "token-9", days: 7 })
+  assert.equal(u.user, "token-9")
+  assert.equal(u.windows[0].name, "近 7 天 Token 用量")
+  assert.equal(u.windows[0].display, "5,010 tokens · 16 次调用")
+  assert.equal(u.windows[0].text, true)
+  assert.equal(u.windows[1].name, "Token 明细")
+  assert.equal(u.windows[1].display, "输入 3,600 / 输出 800 / 缓存 600")
+  assert.equal(u.windows[2].name, "m2")
+  assert.equal(u.windows[2].display, "4,000 tokens · 5 次")
+  assert.equal(u.windows[3].name, "m1")
+})
+
+test("auth.methods 增加官方 OpenAPI（AK/SK）登录方式，带 AK/SK/tokenId 提示", async () => {
+  const hooks = await MaasPlugin({})
+  const methods = hooks.auth.methods
+  const official = methods.find((m) => m.type === "api" && Array.isArray(m.prompts))
+  assert.ok(official)
+  assert.match(official.label, /OpenAPI/)
+  assert.deepEqual(official.prompts.map((p) => p.key), ["apiKey", "accessKeyId", "accessKeySecret", "tokenId"])
+  assert.equal(official.prompts.find((p) => p.key === "accessKeySecret").type, "password")
+  assert.equal(typeof official.authorize, "function")
+})
+
+test("openApiUsageAuthorize 校验输入并返回 metadata，失败时给出原因", async () => {
+  const missing = await _internal.openApiUsageAuthorize({ apiKey: "sk-test" })
+  assert.equal(missing.type, "failed")
+  assert.match(missing.error, /AK\/SK|AccessKey/)
+
+  const orig = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), body: new URLSearchParams(init.body) })
+    return jsonResponse({ response: { result_code: "OK", total: 0, usages: [] } })
+  }
+  try {
+    const out = await _internal.openApiUsageAuthorize({
+      apiKey: "sk-test",
+      accessKeyId: "ak-1",
+      accessKeySecret: "sk-secret",
+      tokenId: "token-abc",
+    })
+    assert.equal(out.type, "success")
+    assert.equal(out.key, "sk-test")
+    assert.deepEqual(out.metadata, {
+      openApiAccessKeyId: "ak-1",
+      openApiAccessKeySecret: "sk-secret",
+      openApiTokenId: "token-abc",
+    })
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].body.get("token_id"), "token-abc")
+  } finally {
+    globalThis.fetch = orig
+  }
+
+  globalThis.fetch = async () =>
+    jsonResponse({ response: { result_code: "PERMISSION_DENIED", result_msg: "no permission", req_msg_id: "rid-2" } })
+  try {
+    const out = await _internal.openApiUsageAuthorize({
+      apiKey: "sk-test",
+      accessKeyId: "ak-1",
+      accessKeySecret: "sk-secret",
+      tokenId: "token-abc",
+    })
+    assert.equal(out.type, "failed")
+    assert.match(out.error, /AK\/SK 验证失败/)
+    assert.match(out.error, /PERMISSION_DENIED/)
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("auth.usage 有 AK/SK 时走官方 OpenAPI，并显示 token 用量", async () => {
+  const orig = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (url, init) => {
+    seen.push(String(url))
+    return jsonResponse({
+      response: {
+        result_code: "OK",
+        total: 1,
+        usages: [{ model_id: "qwen3.8-max", call_count: 3, total_tokens: 1200, input_tokens: 800, output_tokens: 400, cache_tokens: 0 }],
+      },
+    })
+  }
+  try {
+    const hooks = await MaasPlugin({})
+    const u = await hooks.auth.usage(async () => ({
+      type: "api",
+      key: "sk-test",
+      metadata: { openApiAccessKeyId: "ak", openApiAccessKeySecret: "sk", openApiTokenId: "token-1" },
+    }))
+    assert.equal(seen.length, 1)
+    assert.match(seen[0], /openapi\.antdigital\.com\/gateway\.do/)
+    assert.equal(u.windows[0].name, "近 7 天 Token 用量")
+    assert.match(u.windows[0].display, /1,200 tokens/)
+    assert.equal(u.error, undefined)
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("auth.usage 同时有 Cookie 与 AK/SK 时合并两种结果；单种失败不影响另一种", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("maas.antdigital.com")) {
+      return jsonResponse({ success: true, data: { totalRemainingCredit: 99 } })
+    }
+    return jsonResponse({ response: { result_code: "OK", total: 1, usages: [{ model_id: "m1", call_count: 2, total_tokens: 30 }] } })
+  }
+  try {
+    const hooks = await MaasPlugin({})
+    const md = { consoleCookie: "sid=x", tenantId: "t1", openApiAccessKeyId: "ak", openApiAccessKeySecret: "sk", openApiTokenId: "token-1" }
+    const u = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", metadata: md }))
+    assert.equal(u.windows[0].name, "Credits")
+    assert.equal(u.windows[0].balance, 99)
+    assert.ok(u.windows.some((w) => w.name === "近 7 天 Token 用量"))
+    assert.equal(u.plan, "Token Plan for Agent")
+
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("maas.antdigital.com")) {
+        return jsonResponse({ success: true, data: { totalRemainingCredit: 88 } })
+      }
+      return jsonResponse({ response: { result_code: "FORBIDDEN", result_msg: "ak/sk no permission" } })
+    }
+    const u2 = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", metadata: md }))
+    assert.equal(u2.windows[0].name, "Credits")
+    assert.equal(u2.windows[0].balance, 88)
+    assert.ok(u2.windows.some((w) => w.name === "用量查询提示" && /OpenAPI/.test(w.display)))
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("auth.same 把同一 API Key / openApiTokenId 视为同一账号", async () => {
+  const hooks = await MaasPlugin({})
+  assert.equal(hooks.auth.same({ type: "api", key: "sk-a", metadata: {} }, { type: "api", key: "sk-a", metadata: { openApiTokenId: "token-1" } }), true)
+  assert.equal(hooks.auth.same({ type: "api", key: "sk-a", metadata: { openApiTokenId: "token-1" } }, { type: "api", key: "sk-b", metadata: { openApiTokenId: "token-1" } }), true)
+  assert.equal(hooks.auth.same({ type: "api", key: "sk-a", metadata: {} }, { type: "api", key: "sk-b", metadata: {} }), undefined)
+})
