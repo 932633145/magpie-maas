@@ -38,11 +38,14 @@ function toNumber(v) {
   return undefined
 }
 
+let NUM_FMT
+
 function fmtNum(n) {
   const x = toNumber(n)
   if (x === undefined) return String(n ?? "")
   // 不要四舍五入成整数：控制台 8,999.9913 → 8,999.99，0.0087 → 0.01
-  return x.toLocaleString("en-US", { maximumFractionDigits: 2 })
+  // 共用一个 Intl.NumberFormat：每次 x.toLocaleString(...) 都会重新建 formatter（实测慢约 30 倍）。
+  return (NUM_FMT ??= new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 })).format(x)
 }
 
 function bearerHeaders(apiKey) {
