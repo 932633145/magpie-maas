@@ -213,6 +213,10 @@ test("browserLoginMode: 本机 Magpie 未设 MAGPIE_PUBLIC_URL 走专用窗口�
   assert.equal(_internal.browserLoginMode({ MAGPIE_PUBLIC_URL: "" }), "local")
   assert.equal(_internal.browserLoginMode({ MAGPIE_PUBLIC_URL: "   " }), "local")
   assert.equal(_internal.browserLoginMode({ MAGPIE_PUBLIC_URL: "https://magpie.example.com" }), "helper")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_PUBLIC_URL: "\u200b" }), "local")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_PUBLIC_URL: "https://magpie.example.com", MAGPIE_MAAS_LOGIN_MODE: "local" }), "local")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_MAAS_LOGIN_MODE: "helper" }), "helper")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_MAAS_LOGIN_MODE: "LOCAL", MAGPIE_PUBLIC_URL: "https://x" }), "local")
 })
 
 test("chooseBrowserLoginAuthorize: 本机选本机专用窗口，云端选本机助手页面", () => {
@@ -413,4 +417,121 @@ test("loginStartHtml 不包含让用户手动输入验证码的输入框，而�
   assert.match(html, /127\.0\.0\.1:37841\/start/)
   assert.match(html, /不需要输入验证码/)
   assert.doesNotMatch(html, /<input/)
+})
+
+
+function installFakeWebSocket({ autoOpen = false } = {}) {
+  const Orig = globalThis.WebSocket
+  const sockets = []
+  class FakeWS {
+    constructor(url) {
+      this.url = url
+      this.listeners = {}
+      this.closed = false
+      sockets.push(this)
+      if (autoOpen) queueMicrotask(() => this.emit("open"))
+    }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) }
+    emit(type, ev = {}) { for (const fn of [...(this.listeners[type] || [])]) fn(ev) }
+    send() {}
+    close() { this.closed = true; this.emit("close") }
+  }
+  globalThis.WebSocket = FakeWS
+  return { sockets, restore() { globalThis.WebSocket = Orig } }
+}
+
+test("openCdp: socket 关闭时 in-flight send 立即 reject", async () => {
+  const fake = installFakeWebSocket()
+  try {
+    const opening = _internal.openCdp("ws://fake/page", { timeoutMs: 500 })
+    const ws = fake.sockets[0]
+    ws.emit("open")
+    const cdp = await opening
+    const sending = cdp.send("Runtime.evaluate", {})
+    ws.emit("close")
+    await assert.rejects(sending, /已关闭/)
+  } finally { fake.restore() }
+})
+
+test("openCdp: 握手不回时超时并关闭 socket", async () => {
+  const fake = installFakeWebSocket()
+  try {
+    await assert.rejects(_internal.openCdp("ws://fake/page", { timeoutMs: 30 }), /握手超时/)
+    assert.equal(fake.sockets[0].closed, true)
+  } finally { fake.restore() }
+})
+
+test("waitForBrowserLogin: CDP 不回包时仍按 timeoutMs 返回超时", async () => {
+  const fake = installFakeWebSocket({ autoOpen: true })
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => jsonResponse([{ type: "page", url: "https://maas.antdigital.com/x", webSocketDebuggerUrl: "ws://fake/page" }])
+  try {
+    const t0 = Date.now()
+    const out = await _internal.waitForBrowserLogin({ port: 1 }, { timeoutMs: 60, intervalMs: 10 })
+    assert.equal(out.ok, false)
+    assert.match(out.error, /超时/)
+    assert.ok(Date.now() - t0 < 1000)
+  } finally { globalThis.fetch = orig; fake.restore() }
+})
+
+test("waitForBrowserLogin: CDP 不回包时 signal abort 也能立即返回", async () => {
+  const fake = installFakeWebSocket({ autoOpen: true })
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => jsonResponse([{ type: "page", url: "https://maas.antdigital.com/x", webSocketDebuggerUrl: "ws://fake/page" }])
+  try {
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 20)
+    const out = await _internal.waitForBrowserLogin({ port: 1 }, { timeoutMs: 5000, intervalMs: 10, signal: ac.signal })
+    assert.equal(out.ok, false)
+    assert.match(out.error, /已取消/)
+  } finally { globalThis.fetch = orig; fake.restore() }
+})
+
+test("auth.usage 拒绝 tenantId '..' 且不发请求", async () => {
+  const orig = globalThis.fetch
+  let called = false
+  globalThis.fetch = async () => { called = true; return jsonResponse({}) }
+  try {
+    const hooks = await MaasPlugin({})
+    const u = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", metadata: { consoleCookie: "sid=1", tenantId: ".." } }))
+    assert.equal(called, false)
+    assert.deepEqual(u.windows, [])
+    assert.match(u.error, /tenantId 无效/)
+  } finally { globalThis.fetch = orig }
+})
+
+test("auth.usage: 500 响应体里带 Forbidden 不会误报成 403", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => jsonResponse({ message: "Forbidden" }, 500)
+  try {
+    const hooks = await MaasPlugin({})
+    const u = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", metadata: { consoleCookie: "sid=1", tenantId: "t1" } }))
+    assert.match(u.error, /HTTP 500/)
+    assert.doesNotMatch(u.error, /403/)
+    assert.doesNotMatch(u.error, /Cookie 已失效/)
+  } finally { globalThis.fetch = orig }
+})
+
+test("deliverClientLoginResult: 首次投递即消费 state，第二次返回 false", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => jsonResponse({ success: true, data: { totalCredit: 10, totalRemainingCredit: 5 } })
+  try {
+    const flow = await _internal.clientBrowserLoginAuthorize({ apiKey: "sk-test" })
+    const state = new URL(flow.url).searchParams.get("state")
+    const pending = flow.callback(undefined, { signal: new AbortController().signal })
+    assert.equal(_internal.deliverClientLoginResult({ state, tenantId: "t1", cookie: "sid=1" }), true)
+    assert.equal(_internal.deliverClientLoginResult({ state, tenantId: "t2", cookie: "sid=2" }), false)
+    const out = await pending
+    assert.equal(out.type, "success")
+    assert.equal(out.accountId, "t1")
+  } finally { globalThis.fetch = orig; _internal.stopClientLoginServer() }
+})
+
+test("clientBrowserLoginAuthorize: 结果端口被占时 authorize 抛错", async () => {
+  const net = await import("node:net")
+  const blocker = net.createServer()
+  await new Promise((resolve, reject) => { blocker.once("error", reject); blocker.listen(_internal.CLIENT_LOGIN_RESULT_PORT, "127.0.0.1", resolve) })
+  try {
+    await assert.rejects(() => _internal.clientBrowserLoginAuthorize({ apiKey: "sk-test" }), /无法监听/)
+  } finally { await new Promise((resolve) => blocker.close(resolve)); _internal.stopClientLoginServer() }
 })
