@@ -35,7 +35,9 @@
 
 `auth.usage` 的控制台接口是 Cookie 登录态（AntCloud IAM）。选「**浏览器登录（在当前电脑的浏览器打开）**」这个登录方式。
 
-云端 Magpie 跑在 Linux 服务器上，不能也不该在服务器上启动 Chrome。流程是：
+- **本机 Magpie**（没有设置 `MAGPIE_PUBLIC_URL`）：插件直接在本机启动一个专用的 Chrome/Edge 窗口（独立配置目录），
+  你在里面登录后插件用 CDP 自动读 Cookie 和 `tenantId`，**不需要本机登录助手，也不需要反向代理**。
+- **云端 Magpie**（设置了 `MAGPIE_PUBLIC_URL`）：Magpie 跑在 Linux 服务器上，不能也不该在服务器上启动 Chrome。流程是：
 
 1. 按提示填一次 DTMaaS API Key（和 API Key 登录用同一个 Key，成功后合并到同一个账号）。
 2. Magpie 在**你当前电脑的浏览器**打开插件提供的 `/__maas_login/start?state=…` 页面；

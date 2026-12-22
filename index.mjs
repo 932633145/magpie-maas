@@ -676,6 +676,21 @@ async function clientBrowserLoginAuthorize(inputs) {
   }
 }
 
+// 本机 Magpie 自己就能开 Chrome/Edge（browserLoginAuthorize）；云端 Magpie 没有浏览器，
+// 只能把 MAGPIE_PUBLIC_URL 的登录页给用户，再让用户电脑上的本机助手去开（clientBrowserLoginAuthorize）。
+// README 要求云端设置 MAGPIE_PUBLIC_URL，所以它有没有就是这两种部署的分界。
+function browserLoginMode(env = process.env) {
+  return String(env.MAGPIE_PUBLIC_URL || "").trim() ? "helper" : "local"
+}
+
+function chooseBrowserLoginAuthorize(env = process.env) {
+  return browserLoginMode(env) === "helper" ? clientBrowserLoginAuthorize : browserLoginAuthorize
+}
+
+function browserLoginAuthorizeForDeployment(inputs) {
+  return chooseBrowserLoginAuthorize()(inputs)
+}
+
 export default async function MaasPlugin(_input, _options) {
   return {
     config: async (cfg) => {
@@ -709,7 +724,7 @@ export default async function MaasPlugin(_input, _options) {
               placeholder: "sk-...",
             },
           ],
-          authorize: clientBrowserLoginAuthorize,
+          authorize: browserLoginAuthorizeForDeployment,
         },
       ],
 
@@ -799,6 +814,9 @@ export const _internal = {
   readBrowserCookie,
   browserLoginAuthorize,
   clientBrowserLoginAuthorize,
+  browserLoginMode,
+  chooseBrowserLoginAuthorize,
+  browserLoginAuthorizeForDeployment,
   CLIENT_LOGIN_RESULT_PORT,
   deliverClientLoginResult,
   loginStartHtml,
