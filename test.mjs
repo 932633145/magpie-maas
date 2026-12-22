@@ -205,6 +205,47 @@ test("auth.methods: API Key 方式不再要手填 Cookie；另有浏览器登录
   assert.match(oauth.label, /浏览器登录/)
   assert.deepEqual(oauth.prompts.map((p) => p.key), ["apiKey"])
   assert.equal(typeof oauth.authorize, "function")
+  assert.equal(oauth.authorize, _internal.browserLoginAuthorizeForDeployment)
+})
+
+test("browserLoginMode: 本机 Magpie 未设 MAGPIE_PUBLIC_URL 走专用窗口，云端设了才走本机助手", () => {
+  assert.equal(_internal.browserLoginMode({}), "local")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_PUBLIC_URL: "" }), "local")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_PUBLIC_URL: "   " }), "local")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_PUBLIC_URL: "https://magpie.example.com" }), "helper")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_PUBLIC_URL: "\u200b" }), "local")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_PUBLIC_URL: "https://magpie.example.com", MAGPIE_MAAS_LOGIN_MODE: "local" }), "local")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_MAAS_LOGIN_MODE: "helper" }), "helper")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_MAAS_LOGIN_MODE: "LOCAL", MAGPIE_PUBLIC_URL: "https://x" }), "local")
+})
+
+test("chooseBrowserLoginAuthorize: 本机选本机专用窗口，云端选本机助手页面", () => {
+  assert.equal(_internal.chooseBrowserLoginAuthorize({}), _internal.browserLoginAuthorize)
+  assert.equal(_internal.chooseBrowserLoginAuthorize({ MAGPIE_PUBLIC_URL: "https://magpie.example.com" }), _internal.clientBrowserLoginAuthorize)
+})
+
+test("browserLoginAuthorizeForDeployment: 云端 Magpie 仍返回本机助手的登录页", async () => {
+  const saved = process.env.MAGPIE_PUBLIC_URL
+  process.env.MAGPIE_PUBLIC_URL = "https://magpie.example.com"
+  try {
+    let localCalled = false
+    const flow = await _internal.browserLoginAuthorizeForDeployment({ apiKey: "sk-cloud" }, async () => {
+      localCalled = true
+      throw new Error("must not open a browser on the server")
+    })
+    assert.equal(localCalled, false)
+    assert.equal(flow.method, "auto")
+    assert.match(flow.url, /^https:\/\/magpie\.example\.com\/__maas_login\/start\?state=[0-9a-f]{32}$/)
+    assert.match(flow.instructions, /无痕/)
+    const ac = new AbortController()
+    ac.abort()
+    const cancelled = await flow.callback(undefined, { signal: ac.signal })
+    assert.equal(cancelled.type, "failed")
+  } finally {
+    if (saved === undefined) delete process.env.MAGPIE_PUBLIC_URL
+    else process.env.MAGPIE_PUBLIC_URL = saved
+    _internal.stopClientLoginServer()
+  }
 })
 
 test("auth.usage 遇到 403 时给出 cookie 失效提示", async () => {
@@ -215,6 +256,7 @@ test("auth.usage 遇到 403 时给出 cookie 失效提示", async () => {
     const u = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", metadata: { consoleCookie: "sid=old", tenantId: "t" } }))
     assert.deepEqual(u.windows, [])
     assert.match(u.error, /403/)
+    assert.match(u.error, /控制台 Cookie 已失效或没有权限/)
   } finally {
     globalThis.fetch = orig
   }
@@ -257,12 +299,43 @@ test("usageFromOverview 大额整数保持原格式，true zero 仍显示 0", ()
   assert.equal(u.windows[1].display, "0 credits")
 })
 
-test("clientBrowserLoginAuthorize: oauth 返回 method=auto 的云端中转页面，不再让用户粘贴验证码", async () => {
+test("usageFromOverview 回退 totalRemainCredit 并给 user 赋值", () => {
+  const u = _internal.usageFromOverview({ totalCredit: 100, totalRemainCredit: 80 }, "t1")
+  assert.equal(u.windows[0].balance, 80)
+  assert.equal(u.user, "t1")
+})
+
+test("usageFromOverview total=0 不产生 NaN，套餐 remaining 大于 total 时 used 不为负", () => {
+  const z = _internal.usageFromOverview({ totalCredit: 0, totalConsumedCredit: 0 }, "t1")
+  assert.equal(z.windows[0].used, 0)
+  assert.equal(z.windows[0].display, "0 / 0 credits")
+  const p = _internal.usageFromOverview({ activePackages: [{ totalCredit: 10, remainingCredit: 15 }] }, "t1")
+  assert.equal(p.windows[0].used, 0)
+})
+
+test("usageFromOverview 套餐 total=0 时 used 不为 NaN", () => {
+  const u = _internal.usageFromOverview({ activePackages: [{ totalCredit: 0, remainingCredit: 0 }] }, "t1")
+  assert.equal(u.windows[0].used, 0)
+  assert.equal(u.windows[0].display, "0 / 0 credits")
+})
+
+test("auth.usage 只有 cookie 或只有 tenantId 都提示还没有控制台会话", async () => {
   const hooks = await MaasPlugin({})
-  const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
-  assert.equal(typeof oauth.authorize, "function")
-  assert.match(oauth.label, /当前电脑的浏览器/)
-  const flow = await oauth.authorize({ apiKey: "sk-test" })
+  for (const metadata of [{ consoleCookie: "sid=1" }, { tenantId: "t1" }]) {
+    const u = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", metadata }))
+    assert.deepEqual(u.windows, [])
+    assert.match(u.error, /还没有控制台会话/)
+  }
+})
+
+test("auth.usage 非 api 账号返回空窗口", async () => {
+  const hooks = await MaasPlugin({})
+  const u = await hooks.auth.usage(async () => ({ type: "oauth" }))
+  assert.deepEqual(u, { windows: [] })
+})
+
+test("clientBrowserLoginAuthorize: 云端中转页返回 method=auto，不再让用户粘贴验证码", async () => {
+  const flow = await _internal.clientBrowserLoginAuthorize({ apiKey: "sk-test" })
   try {
     assert.equal(flow.method, "auto")
     assert.match(flow.url, /\/__maas_login\/start\?state=[0-9a-f]{32}$/)
@@ -287,9 +360,7 @@ test("clientBrowserLoginAuthorize.callback: 等本机助手回传 tenantId+cooki
     return jsonResponse({ success: true, data: { totalRemainingCredit: 123 } })
   }
   try {
-    const hooks = await MaasPlugin({})
-    const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
-    const flow = await oauth.authorize({ apiKey: "sk-test" })
+    const flow = await _internal.clientBrowserLoginAuthorize({ apiKey: "sk-test" })
     const state = new URL(flow.url).searchParams.get("state")
     const pending = flow.callback(undefined, { signal: new AbortController().signal })
     const delivered = await fetch(`http://127.0.0.1:${_internal.CLIENT_LOGIN_RESULT_PORT}/__maas_login/result`, {
@@ -318,9 +389,7 @@ test("clientBrowserLoginAuthorize.callback: 等本机助手回传 tenantId+cooki
 })
 
 test("clientBrowserLoginAuthorize.callback: 本机助手报错 / 未读到 Cookie 返回 failed", async () => {
-  const hooks = await MaasPlugin({})
-  const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
-  const flow = await oauth.authorize({ apiKey: "sk-test" })
+  const flow = await _internal.clientBrowserLoginAuthorize({ apiKey: "sk-test" })
   const state = new URL(flow.url).searchParams.get("state")
   const pending = flow.callback(undefined, { signal: new AbortController().signal })
   _internal.deliverClientLoginResult({ state, error: "没有等到登录" })
@@ -330,9 +399,139 @@ test("clientBrowserLoginAuthorize.callback: 本机助手报错 / 未读到 Cooki
   _internal.stopClientLoginServer()
 })
 
+test("clientBrowserLoginAuthorize.callback: 只有 tenantId 或只有 cookie 都返回 failed", async () => {
+  for (const [payload, re] of [[{ cookie: "sid=1" }, /tenantId/], [{ tenantId: "t1" }, /Cookie/]]) {
+    const flow = await _internal.clientBrowserLoginAuthorize({ apiKey: "sk-test" })
+    const state = new URL(flow.url).searchParams.get("state")
+    const pending = flow.callback(undefined, { signal: new AbortController().signal })
+    _internal.deliverClientLoginResult({ state, ...payload })
+    const out = await pending
+    assert.equal(out.type, "failed")
+    assert.match(out.error, re)
+    _internal.stopClientLoginServer()
+  }
+})
+
 test("loginStartHtml 不包含让用户手动输入验证码的输入框，而是调用本机助手", () => {
   const html = _internal.loginStartHtml("a".repeat(32))
   assert.match(html, /127\.0\.0\.1:37841\/start/)
   assert.match(html, /不需要输入验证码/)
   assert.doesNotMatch(html, /<input/)
+})
+
+
+function installFakeWebSocket({ autoOpen = false } = {}) {
+  const Orig = globalThis.WebSocket
+  const sockets = []
+  class FakeWS {
+    constructor(url) {
+      this.url = url
+      this.listeners = {}
+      this.closed = false
+      sockets.push(this)
+      if (autoOpen) queueMicrotask(() => this.emit("open"))
+    }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) }
+    emit(type, ev = {}) { for (const fn of [...(this.listeners[type] || [])]) fn(ev) }
+    send() {}
+    close() { this.closed = true; this.emit("close") }
+  }
+  globalThis.WebSocket = FakeWS
+  return { sockets, restore() { globalThis.WebSocket = Orig } }
+}
+
+test("openCdp: socket 关闭时 in-flight send 立即 reject", async () => {
+  const fake = installFakeWebSocket()
+  try {
+    const opening = _internal.openCdp("ws://fake/page", { timeoutMs: 500 })
+    const ws = fake.sockets[0]
+    ws.emit("open")
+    const cdp = await opening
+    const sending = cdp.send("Runtime.evaluate", {})
+    ws.emit("close")
+    await assert.rejects(sending, /已关闭/)
+  } finally { fake.restore() }
+})
+
+test("openCdp: 握手不回时超时并关闭 socket", async () => {
+  const fake = installFakeWebSocket()
+  try {
+    await assert.rejects(_internal.openCdp("ws://fake/page", { timeoutMs: 30 }), /握手超时/)
+    assert.equal(fake.sockets[0].closed, true)
+  } finally { fake.restore() }
+})
+
+test("waitForBrowserLogin: CDP 不回包时仍按 timeoutMs 返回超时", async () => {
+  const fake = installFakeWebSocket({ autoOpen: true })
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => jsonResponse([{ type: "page", url: "https://maas.antdigital.com/x", webSocketDebuggerUrl: "ws://fake/page" }])
+  try {
+    const t0 = Date.now()
+    const out = await _internal.waitForBrowserLogin({ port: 1 }, { timeoutMs: 60, intervalMs: 10 })
+    assert.equal(out.ok, false)
+    assert.match(out.error, /超时/)
+    assert.ok(Date.now() - t0 < 1000)
+  } finally { globalThis.fetch = orig; fake.restore() }
+})
+
+test("waitForBrowserLogin: CDP 不回包时 signal abort 也能立即返回", async () => {
+  const fake = installFakeWebSocket({ autoOpen: true })
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => jsonResponse([{ type: "page", url: "https://maas.antdigital.com/x", webSocketDebuggerUrl: "ws://fake/page" }])
+  try {
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 20)
+    const out = await _internal.waitForBrowserLogin({ port: 1 }, { timeoutMs: 5000, intervalMs: 10, signal: ac.signal })
+    assert.equal(out.ok, false)
+    assert.match(out.error, /已取消/)
+  } finally { globalThis.fetch = orig; fake.restore() }
+})
+
+test("auth.usage 拒绝 tenantId '..' 且不发请求", async () => {
+  const orig = globalThis.fetch
+  let called = false
+  globalThis.fetch = async () => { called = true; return jsonResponse({}) }
+  try {
+    const hooks = await MaasPlugin({})
+    const u = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", metadata: { consoleCookie: "sid=1", tenantId: ".." } }))
+    assert.equal(called, false)
+    assert.deepEqual(u.windows, [])
+    assert.match(u.error, /tenantId 无效/)
+  } finally { globalThis.fetch = orig }
+})
+
+test("auth.usage: 500 响应体里带 Forbidden 不会误报成 403", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => jsonResponse({ message: "Forbidden" }, 500)
+  try {
+    const hooks = await MaasPlugin({})
+    const u = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", metadata: { consoleCookie: "sid=1", tenantId: "t1" } }))
+    assert.match(u.error, /HTTP 500/)
+    assert.doesNotMatch(u.error, /403/)
+    assert.doesNotMatch(u.error, /Cookie 已失效/)
+  } finally { globalThis.fetch = orig }
+})
+
+test("deliverClientLoginResult: 首次投递即消费 state，第二次返回 false", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => jsonResponse({ success: true, data: { totalCredit: 10, totalRemainingCredit: 5 } })
+  try {
+    const flow = await _internal.clientBrowserLoginAuthorize({ apiKey: "sk-test" })
+    const state = new URL(flow.url).searchParams.get("state")
+    const pending = flow.callback(undefined, { signal: new AbortController().signal })
+    assert.equal(_internal.deliverClientLoginResult({ state, tenantId: "t1", cookie: "sid=1" }), true)
+    assert.equal(_internal.deliverClientLoginResult({ state, tenantId: "t2", cookie: "sid=2" }), false)
+    const out = await pending
+    assert.equal(out.type, "success")
+    assert.equal(out.accountId, "t1")
+  } finally { globalThis.fetch = orig; _internal.stopClientLoginServer() }
+})
+
+test("clientBrowserLoginAuthorize: 结果端口被占时 authorize 抛错", async () => {
+  const net = await import("node:net")
+  const blocker = net.createServer()
+  await new Promise((resolve, reject) => { blocker.once("error", reject); blocker.listen(_internal.CLIENT_LOGIN_RESULT_PORT, "127.0.0.1", resolve) })
+  try {
+    await assert.rejects(() => _internal.clientBrowserLoginAuthorize({ apiKey: "sk-test" }), /无法监听/)
+  } finally { await new Promise((resolve) => blocker.close(resolve)); _internal.stopClientLoginServer() }
 })

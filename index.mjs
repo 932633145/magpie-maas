@@ -38,11 +38,14 @@ function toNumber(v) {
   return undefined
 }
 
+let NUM_FMT
+
 function fmtNum(n) {
   const x = toNumber(n)
   if (x === undefined) return String(n ?? "")
   // 不要四舍五入成整数：控制台 8,999.9913 → 8,999.99，0.0087 → 0.01
-  return x.toLocaleString("en-US", { maximumFractionDigits: 2 })
+  // 共用一个 Intl.NumberFormat：每次 x.toLocaleString(...) 都会重新建 formatter（实测慢约 30 倍）。
+  return (NUM_FMT ??= new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 })).format(x)
 }
 
 function bearerHeaders(apiKey) {
@@ -184,6 +187,7 @@ function unwrapConsole(json) {
 }
 
 async function fetchCreditOverview(tenantId, cookie) {
+  if (!tenantId || tenantId === "." || tenantId === "..") throw new Error("tenantId 无效")
   const url = `${CONSOLE_BASE}/api/v1/tenants/${encodeURIComponent(tenantId)}/credit/plan/overview`
   const res = await fetch(url, {
     headers: {
@@ -197,7 +201,10 @@ async function fetchCreditOverview(tenantId, cookie) {
   const { text, json } = await readJsonResponse(res)
   if (!res.ok) {
     const msg = json?.errorMsg || json?.errorDetail || text.slice(0, 200)
-    throw new Error(`HTTP ${res.status}${msg ? ": " + msg : ""}`)
+    const err = new Error(`HTTP ${res.status}${msg ? ": " + msg : ""}`)
+    err.status = res.status
+    if (json?.errorCode !== undefined) err.code = json.errorCode
+    throw err
   }
   const data = unwrapConsole(json)
   if (!data || typeof data !== "object") throw new Error("credit plan overview 返回格式异常")
@@ -272,8 +279,9 @@ function usageFromOverview(d, tenantId) {
 }
 
 function looksLikeConsoleSessionMissing(err) {
-  const s = String(err?.message || "")
-  return /HTTP 403|Forbidden|verifyUserSession|errorCode":10002/.test(s)
+  if (Number(err?.status) === 403 || Number(err?.code) === 10002) return true
+  if (err?.status) return false
+  return /verifyUserSession|errorCode":10002/.test(String(err?.message || ""))
 }
 
 // ---------------------------------------------------------------------------
@@ -333,7 +341,7 @@ function getFreePort() {
   })
 }
 
-function openCdp(wsUrl) {
+function openCdp(wsUrl, { timeoutMs = 5000, sendTimeoutMs = 15000 } = {}) {
   return new Promise((resolve, reject) => {
     let ws
     try {
@@ -344,6 +352,19 @@ function openCdp(wsUrl) {
     }
     const pending = new Map()
     let seq = 0
+    let finished = false
+    let closed = false
+    const failPending = (err) => {
+      for (const p of pending.values()) p.reject(err)
+      pending.clear()
+    }
+    const timer = setTimeout(() => {
+      if (finished) return
+      finished = true
+      closed = true
+      try { ws.close() } catch {}
+      reject(new Error("CDP WebSocket 握手超时"))
+    }, timeoutMs)
     ws.addEventListener("message", (ev) => {
       let msg
       try {
@@ -358,22 +379,52 @@ function openCdp(wsUrl) {
         else p.resolve(msg.result)
       }
     })
-    ws.addEventListener("open", () =>
+    ws.addEventListener("open", () => {
+      if (finished) return
+      finished = true
+      clearTimeout(timer)
       resolve({
         ws,
         send(method, params = {}) {
           return new Promise((res, rej) => {
+            if (closed) { rej(new Error("CDP WebSocket 已关闭")); return }
             const id = ++seq
-            pending.set(id, { resolve: res, reject: rej })
-            ws.send(JSON.stringify({ id, method, params }))
+            const t = setTimeout(() => {
+              pending.delete(id)
+              rej(new Error("CDP 请求超时：" + method))
+            }, sendTimeoutMs)
+            pending.set(id, {
+              resolve: (v) => { clearTimeout(t); res(v) },
+              reject: (e) => { clearTimeout(t); rej(e) },
+            })
+            try {
+              ws.send(JSON.stringify({ id, method, params }))
+            } catch (err) {
+              pending.delete(id)
+              clearTimeout(t)
+              rej(err)
+            }
           })
         },
         close() {
+          closed = true
           try { ws.close() } catch {}
         },
       })
-    )
-    ws.addEventListener("error", () => reject(new Error("CDP WebSocket 连接失败")))
+    })
+    ws.addEventListener("close", () => {
+      closed = true
+      clearTimeout(timer)
+      const err = new Error("CDP WebSocket 已关闭")
+      if (!finished) { finished = true; reject(err) }
+      failPending(err)
+    })
+    ws.addEventListener("error", () => {
+      const err = new Error("CDP WebSocket 连接失败")
+      clearTimeout(timer)
+      if (!finished) { finished = true; reject(err) }
+      failPending(err)
+    })
   })
 }
 
@@ -430,9 +481,9 @@ function stopBrowserLogin(state) {
   try { state?.proc?.kill() } catch {}
 }
 
-async function getBrowserPage(port) {
+async function getBrowserPage(port, timeoutMs = 3000) {
   try {
-    const r = await fetch(`http://127.0.0.1:${port}/json/list`)
+    const r = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(timeoutMs) })
     if (!r.ok) return null
     const list = await r.json()
     return list.find((t) => t.type === "page" && String(t.url || "").includes("antdigital")) || list.find((t) => t.type === "page") || null
@@ -455,41 +506,53 @@ async function readBrowserCookie(cdp) {
 async function waitForBrowserLogin(state, { timeoutMs = 300000, intervalMs = 1500, signal } = {}) {
   const started = Date.now()
   let cdp = null
+  let stopError = ""
+  let wake = null
+  const stop = new Promise((resolve) => { wake = resolve })
+  const halt = (msg) => { if (!stopError) { stopError = msg; wake?.() } }
+  const onAbort = () => halt("已取消浏览器登录")
+  if (signal?.aborted) return { ok: false, error: "已取消浏览器登录" }
+  signal?.addEventListener("abort", onAbort, { once: true })
+  const timer = setTimeout(() => halt("浏览器登录超时：请重新点击「浏览器登录」再试"), timeoutMs)
+  const left = () => Math.max(50, timeoutMs - (Date.now() - started))
+  const race = (promise) => Promise.race([promise, stop.then(() => { throw new Error(stopError || "已取消浏览器登录") })])
   try {
-    while (Date.now() - started < timeoutMs) {
-      if (signal?.aborted) return { ok: false, error: "已取消浏览器登录" }
+    while (!stopError) {
       try {
         if (!cdp) {
-          const page = await getBrowserPage(state.port)
-          if (page?.webSocketDebuggerUrl) cdp = await openCdp(page.webSocketDebuggerUrl)
+          const page = await race(getBrowserPage(state.port, left()))
+          if (page?.webSocketDebuggerUrl) cdp = await race(openCdp(page.webSocketDebuggerUrl, { timeoutMs: left() }))
         }
         if (cdp) {
-          const ev = await cdp.send("Runtime.evaluate", {
+          const ev = await race(cdp.send("Runtime.evaluate", {
             expression: "(()=>{try{return localStorage.getItem('dtmaas_user_info')}catch(e){return null}})()",
             returnByValue: true,
-          })
+          }))
           const raw = ev?.result?.value
           if (typeof raw === "string" && raw) {
             let info = null
             try { info = JSON.parse(raw) } catch {}
             const tenantId = String(info?.tenantId || info?.userId || info?.uid || info?.id || "").trim()
             if (tenantId) {
-              const cookie = await readBrowserCookie(cdp)
+              const cookie = await race(readBrowserCookie(cdp))
               if (cookie) return { ok: true, tenantId, cookie, userInfo: info }
             }
           }
         }
       } catch {
+        if (stopError) break
+        try { cdp?.close() } catch {}
         cdp = null
       }
-      await sleep(intervalMs)
+      await Promise.race([sleep(intervalMs), stop])
     }
-    return { ok: false, error: "浏览器登录超时：请重新点击「浏览器登录」再试" }
+    return { ok: false, error: stopError || "浏览器登录超时：请重新点击「浏览器登录」再试" }
   } finally {
+    clearTimeout(timer)
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort)
     try { cdp?.close() } catch {}
   }
 }
-
 async function browserLoginAuthorize(inputs) {
   const apiKey = String(inputs?.apiKey || "").trim()
   if (!apiKey) throw new Error("请先填 DTMaaS API Key（和 API Key 登录同一个 Key）")
@@ -565,14 +628,19 @@ function loginStartHtml(state) {
 }
 
 function deliverClientLoginResult(data) {
-  const pending = pendingClientLogins.get(String(data?.state || ""))
+  const state = String(data?.state || "")
+  const pending = pendingClientLogins.get(state)
   if (!pending) return false
+  pendingClientLogins.delete(state)
   pending.resolve(data)
   return true
 }
 
+let clientLoginServerStarting = null
+
 function startClientLoginServer() {
-  if (clientLoginServer) return clientLoginServer
+  if (clientLoginServer) return Promise.resolve(clientLoginServer)
+  if (clientLoginServerStarting) return clientLoginServerStarting
   const server = createHttpServer((req, res) => {
     const u = new URL(req.url || "/", "http://127.0.0.1")
     if (req.method === "GET" && u.pathname === "/__maas_login/start") {
@@ -587,14 +655,16 @@ function startClientLoginServer() {
       return
     }
     if (req.method === "POST" && u.pathname === "/__maas_login/result") {
-      let body = ""
+      const chunks = []
+      let size = 0
       req.on("data", (chunk) => {
-        body += chunk
-        if (body.length > 131072) req.destroy()
+        chunks.push(chunk)
+        size += chunk.length
+        if (size > 131072) req.destroy()
       })
       req.on("end", () => {
         let data
-        try { data = JSON.parse(body) } catch { data = null }
+        try { data = JSON.parse(Buffer.concat(chunks).toString("utf8")) } catch { data = null }
         const ok = data ? deliverClientLoginResult(data) : false
         res.writeHead(ok ? 200 : 404, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" })
         res.end(JSON.stringify(ok ? { ok: true } : { ok: false, error: "unknown or expired login state" }))
@@ -604,16 +674,23 @@ function startClientLoginServer() {
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" })
     res.end("not found")
   })
-  server.on("error", (err) => {
-    console.error(`magpie-maas login result server: ${err.message}`)
-    if (clientLoginServer === server) clientLoginServer = null
+  clientLoginServerStarting = new Promise((resolve, reject) => {
+    const onStartError = (err) => {
+      clientLoginServerStarting = null
+      reject(new Error("登录结果服务器无法监听 127.0.0.1:" + CLIENT_LOGIN_RESULT_PORT + "：" + err.message))
+    }
+    server.once("error", onStartError)
+    server.listen(CLIENT_LOGIN_RESULT_PORT, "127.0.0.1", () => {
+      server.off("error", onStartError)
+      server.on("error", (err) => console.error(`magpie-maas login result server: ${err.message}`))
+      clientLoginServer = server
+      clientLoginServerStarting = null
+      console.error(`magpie-maas login result server listening on 127.0.0.1:${CLIENT_LOGIN_RESULT_PORT}`)
+      resolve(server)
+    })
+    server.unref?.()
   })
-  server.listen(CLIENT_LOGIN_RESULT_PORT, "127.0.0.1", () => {
-    console.error(`magpie-maas login result server listening on 127.0.0.1:${CLIENT_LOGIN_RESULT_PORT}`)
-  })
-  server.unref?.()
-  clientLoginServer = server
-  return server
+  return clientLoginServerStarting
 }
 
 /**
@@ -627,7 +704,7 @@ function startClientLoginServer() {
 async function clientBrowserLoginAuthorize(inputs) {
   const apiKey = String(inputs?.apiKey || "").trim()
   if (!apiKey) throw new Error("请先填 DTMaaS API Key（和 API Key 登录同一个 Key）")
-  startClientLoginServer()
+  await startClientLoginServer()
   const state = randomBytes(16).toString("hex")
   let resolveResult
   const promise = new Promise((resolve) => { resolveResult = resolve })
@@ -676,6 +753,24 @@ async function clientBrowserLoginAuthorize(inputs) {
   }
 }
 
+// 本机 Magpie 自己就能开 Chrome/Edge（browserLoginAuthorize）；云端 Magpie 没有浏览器，
+// 只能把 MAGPIE_PUBLIC_URL 的登录页给用户，再让用户电脑上的本机助手去开（clientBrowserLoginAuthorize）。
+// README 要求云端设置 MAGPIE_PUBLIC_URL，所以它有没有就是这两种部署的分界。
+function browserLoginMode(env = process.env) {
+  const forced = String(env.MAGPIE_MAAS_LOGIN_MODE || "").trim().toLowerCase()
+  if (forced === "local" || forced === "helper") return forced
+  const publicUrl = String(env.MAGPIE_PUBLIC_URL || "").replace(/[\u200b-\u200d\u2060]/g, "").trim()
+  return publicUrl ? "helper" : "local"
+}
+
+function chooseBrowserLoginAuthorize(env = process.env) {
+  return browserLoginMode(env) === "helper" ? clientBrowserLoginAuthorize : browserLoginAuthorize
+}
+
+function browserLoginAuthorizeForDeployment(inputs) {
+  return chooseBrowserLoginAuthorize()(inputs)
+}
+
 export default async function MaasPlugin(_input, _options) {
   return {
     config: async (cfg) => {
@@ -709,7 +804,7 @@ export default async function MaasPlugin(_input, _options) {
               placeholder: "sk-...",
             },
           ],
-          authorize: clientBrowserLoginAuthorize,
+          authorize: browserLoginAuthorizeForDeployment,
         },
       ],
 
@@ -799,6 +894,9 @@ export const _internal = {
   readBrowserCookie,
   browserLoginAuthorize,
   clientBrowserLoginAuthorize,
+  browserLoginMode,
+  chooseBrowserLoginAuthorize,
+  browserLoginAuthorizeForDeployment,
   CLIENT_LOGIN_RESULT_PORT,
   deliverClientLoginResult,
   loginStartHtml,
