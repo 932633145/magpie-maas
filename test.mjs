@@ -205,6 +205,7 @@ test("auth.methods: API Key 方式不再要手填 Cookie；另有浏览器登录
   assert.match(oauth.label, /浏览器登录/)
   assert.deepEqual(oauth.prompts.map((p) => p.key), ["apiKey"])
   assert.equal(typeof oauth.authorize, "function")
+  assert.equal(oauth.authorize, _internal.browserLoginAuthorizeForDeployment)
 })
 
 test("browserLoginMode: 本机 Magpie 未设 MAGPIE_PUBLIC_URL 走专用窗口，云端设了才走本机助手", () => {
@@ -251,6 +252,7 @@ test("auth.usage 遇到 403 时给出 cookie 失效提示", async () => {
     const u = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", metadata: { consoleCookie: "sid=old", tenantId: "t" } }))
     assert.deepEqual(u.windows, [])
     assert.match(u.error, /403/)
+    assert.match(u.error, /控制台 Cookie 已失效或没有权限/)
   } finally {
     globalThis.fetch = orig
   }
@@ -291,6 +293,41 @@ test("usageFromOverview 大额整数保持原格式，true zero 仍显示 0", ()
   const u = _internal.usageFromOverview({ totalCredit: 13000, totalRemainingCredit: 13000, monthlyConsumedCredit: 0 }, "t1")
   assert.equal(u.windows[0].balanceText, "13,000")
   assert.equal(u.windows[1].display, "0 credits")
+})
+
+test("usageFromOverview 回退 totalRemainCredit 并给 user 赋值", () => {
+  const u = _internal.usageFromOverview({ totalCredit: 100, totalRemainCredit: 80 }, "t1")
+  assert.equal(u.windows[0].balance, 80)
+  assert.equal(u.user, "t1")
+})
+
+test("usageFromOverview total=0 不产生 NaN，套餐 remaining 大于 total 时 used 不为负", () => {
+  const z = _internal.usageFromOverview({ totalCredit: 0, totalConsumedCredit: 0 }, "t1")
+  assert.equal(z.windows[0].used, 0)
+  assert.equal(z.windows[0].display, "0 / 0 credits")
+  const p = _internal.usageFromOverview({ activePackages: [{ totalCredit: 10, remainingCredit: 15 }] }, "t1")
+  assert.equal(p.windows[0].used, 0)
+})
+
+test("usageFromOverview 套餐 total=0 时 used 不为 NaN", () => {
+  const u = _internal.usageFromOverview({ activePackages: [{ totalCredit: 0, remainingCredit: 0 }] }, "t1")
+  assert.equal(u.windows[0].used, 0)
+  assert.equal(u.windows[0].display, "0 / 0 credits")
+})
+
+test("auth.usage 只有 cookie 或只有 tenantId 都提示还没有控制台会话", async () => {
+  const hooks = await MaasPlugin({})
+  for (const metadata of [{ consoleCookie: "sid=1" }, { tenantId: "t1" }]) {
+    const u = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", metadata }))
+    assert.deepEqual(u.windows, [])
+    assert.match(u.error, /还没有控制台会话/)
+  }
+})
+
+test("auth.usage 非 api 账号返回空窗口", async () => {
+  const hooks = await MaasPlugin({})
+  const u = await hooks.auth.usage(async () => ({ type: "oauth" }))
+  assert.deepEqual(u, { windows: [] })
 })
 
 test("clientBrowserLoginAuthorize: 云端中转页返回 method=auto，不再让用户粘贴验证码", async () => {
@@ -356,6 +393,19 @@ test("clientBrowserLoginAuthorize.callback: 本机助手报错 / 未读到 Cooki
   assert.equal(out.type, "failed")
   assert.match(out.error, /浏览器登录失败/)
   _internal.stopClientLoginServer()
+})
+
+test("clientBrowserLoginAuthorize.callback: 只有 tenantId 或只有 cookie 都返回 failed", async () => {
+  for (const [payload, re] of [[{ cookie: "sid=1" }, /tenantId/], [{ tenantId: "t1" }, /Cookie/]]) {
+    const flow = await _internal.clientBrowserLoginAuthorize({ apiKey: "sk-test" })
+    const state = new URL(flow.url).searchParams.get("state")
+    const pending = flow.callback(undefined, { signal: new AbortController().signal })
+    _internal.deliverClientLoginResult({ state, ...payload })
+    const out = await pending
+    assert.equal(out.type, "failed")
+    assert.match(out.error, re)
+    _internal.stopClientLoginServer()
+  }
 })
 
 test("loginStartHtml 不包含让用户手动输入验证码的输入框，而是调用本机助手", () => {
