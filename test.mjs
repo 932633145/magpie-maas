@@ -207,6 +207,42 @@ test("auth.methods: API Key 方式不再要手填 Cookie；另有浏览器登录
   assert.equal(typeof oauth.authorize, "function")
 })
 
+test("browserLoginMode: 本机 Magpie 未设 MAGPIE_PUBLIC_URL 走专用窗口，云端设了才走本机助手", () => {
+  assert.equal(_internal.browserLoginMode({}), "local")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_PUBLIC_URL: "" }), "local")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_PUBLIC_URL: "   " }), "local")
+  assert.equal(_internal.browserLoginMode({ MAGPIE_PUBLIC_URL: "https://magpie.example.com" }), "helper")
+})
+
+test("chooseBrowserLoginAuthorize: 本机选本机专用窗口，云端选本机助手页面", () => {
+  assert.equal(_internal.chooseBrowserLoginAuthorize({}), _internal.browserLoginAuthorize)
+  assert.equal(_internal.chooseBrowserLoginAuthorize({ MAGPIE_PUBLIC_URL: "https://magpie.example.com" }), _internal.clientBrowserLoginAuthorize)
+})
+
+test("browserLoginAuthorizeForDeployment: 云端 Magpie 仍返回本机助手的登录页", async () => {
+  const saved = process.env.MAGPIE_PUBLIC_URL
+  process.env.MAGPIE_PUBLIC_URL = "https://magpie.example.com"
+  try {
+    let localCalled = false
+    const flow = await _internal.browserLoginAuthorizeForDeployment({ apiKey: "sk-cloud" }, async () => {
+      localCalled = true
+      throw new Error("must not open a browser on the server")
+    })
+    assert.equal(localCalled, false)
+    assert.equal(flow.method, "auto")
+    assert.match(flow.url, /^https:\/\/magpie\.example\.com\/__maas_login\/start\?state=[0-9a-f]{32}$/)
+    assert.match(flow.instructions, /无痕/)
+    const ac = new AbortController()
+    ac.abort()
+    const cancelled = await flow.callback(undefined, { signal: ac.signal })
+    assert.equal(cancelled.type, "failed")
+  } finally {
+    if (saved === undefined) delete process.env.MAGPIE_PUBLIC_URL
+    else process.env.MAGPIE_PUBLIC_URL = saved
+    _internal.stopClientLoginServer()
+  }
+})
+
 test("auth.usage 遇到 403 时给出 cookie 失效提示", async () => {
   const orig = globalThis.fetch
   globalThis.fetch = async () => jsonResponse({ success: false, errorMsg: "Forbidden", errorCode: 10002 }, 403)
@@ -257,12 +293,8 @@ test("usageFromOverview 大额整数保持原格式，true zero 仍显示 0", ()
   assert.equal(u.windows[1].display, "0 credits")
 })
 
-test("clientBrowserLoginAuthorize: oauth 返回 method=auto 的云端中转页面，不再让用户粘贴验证码", async () => {
-  const hooks = await MaasPlugin({})
-  const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
-  assert.equal(typeof oauth.authorize, "function")
-  assert.match(oauth.label, /当前电脑的浏览器/)
-  const flow = await oauth.authorize({ apiKey: "sk-test" })
+test("clientBrowserLoginAuthorize: 云端中转页返回 method=auto，不再让用户粘贴验证码", async () => {
+  const flow = await _internal.clientBrowserLoginAuthorize({ apiKey: "sk-test" })
   try {
     assert.equal(flow.method, "auto")
     assert.match(flow.url, /\/__maas_login\/start\?state=[0-9a-f]{32}$/)
@@ -287,9 +319,7 @@ test("clientBrowserLoginAuthorize.callback: 等本机助手回传 tenantId+cooki
     return jsonResponse({ success: true, data: { totalRemainingCredit: 123 } })
   }
   try {
-    const hooks = await MaasPlugin({})
-    const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
-    const flow = await oauth.authorize({ apiKey: "sk-test" })
+    const flow = await _internal.clientBrowserLoginAuthorize({ apiKey: "sk-test" })
     const state = new URL(flow.url).searchParams.get("state")
     const pending = flow.callback(undefined, { signal: new AbortController().signal })
     const delivered = await fetch(`http://127.0.0.1:${_internal.CLIENT_LOGIN_RESULT_PORT}/__maas_login/result`, {
@@ -318,9 +348,7 @@ test("clientBrowserLoginAuthorize.callback: 等本机助手回传 tenantId+cooki
 })
 
 test("clientBrowserLoginAuthorize.callback: 本机助手报错 / 未读到 Cookie 返回 failed", async () => {
-  const hooks = await MaasPlugin({})
-  const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
-  const flow = await oauth.authorize({ apiKey: "sk-test" })
+  const flow = await _internal.clientBrowserLoginAuthorize({ apiKey: "sk-test" })
   const state = new URL(flow.url).searchParams.get("state")
   const pending = flow.callback(undefined, { signal: new AbortController().signal })
   _internal.deliverClientLoginResult({ state, error: "没有等到登录" })
