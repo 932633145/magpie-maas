@@ -530,7 +530,7 @@ const pendingClientLogins = new Map()
 let clientLoginServer = null
 
 function publicLoginBase() {
-  return String(process.env.MAGPIE_PUBLIC_URL || "http://127.0.0.1:3425").replace(/\/+$/, "")
+  return String(process.env.MAGPIE_PUBLIC_URL || `http://127.0.0.1:${CLIENT_LOGIN_RESULT_PORT}`).replace(/\/+$/, "")
 }
 
 function loginStartHtml(state) {

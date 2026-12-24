@@ -278,6 +278,24 @@ test("clientBrowserLoginAuthorize: oauth 返回 method=auto 的云端中转页�
   }
 })
 
+test("clientBrowserLoginAuthorize: 默认登录地址指向本机结果服务端口，MAGPIE_PUBLIC_URL 仍可覆盖", async () => {
+  const hooks = await MaasPlugin({})
+  const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
+  const prev = process.env.MAGPIE_PUBLIC_URL
+  delete process.env.MAGPIE_PUBLIC_URL
+  try {
+    const flow = await oauth.authorize({ apiKey: "sk-test" })
+    assert.equal(new URL(flow.url).origin, `http://127.0.0.1:${_internal.CLIENT_LOGIN_RESULT_PORT}`)
+    process.env.MAGPIE_PUBLIC_URL = "https://magpie.example.com:7443/"
+    const cloud = await oauth.authorize({ apiKey: "sk-test" })
+    assert.equal(new URL(cloud.url).origin, "https://magpie.example.com:7443")
+  } finally {
+    if (prev === undefined) delete process.env.MAGPIE_PUBLIC_URL
+    else process.env.MAGPIE_PUBLIC_URL = prev
+    _internal.stopClientLoginServer()
+  }
+})
+
 test("clientBrowserLoginAuthorize.callback: 等本机助手回传 tenantId+cookie → 验证控制台后自动保存 metadata", async () => {
   const orig = globalThis.fetch
   const seen = []

@@ -35,7 +35,9 @@
 
 `auth.usage` 的控制台接口是 Cookie 登录态（AntCloud IAM）。选「**浏览器登录（在当前电脑的浏览器打开）**」这个登录方式。
 
-云端 Magpie 跑在 Linux 服务器上，不能也不该在服务器上启动 Chrome。流程是：
+云端 Magpie 跑在 Linux 服务器上，不能也不该在服务器上启动 Chrome。本机 Magpie（未设置 `MAGPIE_PUBLIC_URL`）时，登录页面直接由插件自己的结果服务提供（`http://127.0.0.1:17842/__maas_login/start?state=…`），不需要 nginx 反代，但仍需本机登录助手在运行：
+
+> 本地直连只适用于浏览器和 Magpie 在同一台电脑的情况。流程是：
 
 1. 按提示填一次 DTMaaS API Key（和 API Key 登录用同一个 Key，成功后合并到同一个账号）。
 2. Magpie 在**你当前电脑的浏览器**打开插件提供的 `/__maas_login/start?state=…` 页面；
@@ -70,7 +72,7 @@ node client-helper/maas-login-helper.mjs
 
 #### 云端需要的配套
 
-- 环境变量 `MAGPIE_PUBLIC_URL=https://<你的域名>:<端口>`，插件用它生成 `/__maas_login/start?state=…` 链接
+- 环境变量 `MAGPIE_PUBLIC_URL=https://<你的域名>:<端口>`，插件用它生成 `/__maas_login/start?state=…` 链接（未设置时默认用本机的 `http://127.0.0.1:17842`，即插件自己的结果服务）
 - nginx 把 `/__maas_login/` 反代到插件在 `127.0.0.1:17842` 上开的登录中转服务（GET `/__maas_login/start`、POST `/__maas_login/result`）
 - `MAGPIE_MAAS_RESULT_PORT` 可改结果服务端口（默认 17842）
 - 若只是用模型，选「DTMaaS API Key」方式直接填 Key 即可；浏览器登录只是多显示 Credits 余额。
