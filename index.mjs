@@ -45,6 +45,15 @@ function fmtNum(n) {
   return x.toLocaleString("en-US", { maximumFractionDigits: 2 })
 }
 
+/** 到期时刻 → ISO；magpie 的 runsOutAt 只认 ISO / 时间戳（日期字符串整条会被丢掉）。
+ *  纯日期按北京时间（UTC+8）当天 23:59:59 补全，不随运行机器的时区漂移。 */
+function expireIso(value) {
+  const s = String(value ?? "").trim()
+  if (!s) return ""
+  const ms = Date.parse(s.includes("T") ? s : `${s}T23:59:59+08:00`)
+  return Number.isNaN(ms) ? "" : new Date(ms).toISOString()
+}
+
 function bearerHeaders(apiKey) {
   return {
     Authorization: `Bearer ${apiKey}`,
@@ -260,7 +269,10 @@ function usageFromOverview(d, tenantId) {
     }
     // 到期作废（不是周期重置）：宿主用 runsOutAt 表示“届时剩下的会失效”，
     // 写进 resetsAt 会被当成会恢复额度的重置时间。
-    if (p.expireTime) w.runsOutAt = String(p.expireTime)
+    // 宿主只认 ISO / 时间戳：日期字符串（如 "2026-12-30"）先补全成北京时间 23:59:59 的 ISO，
+    // 否则整条 runsOutAt/runsOut 会被丢掉；解析不了时退回 expireDays。
+    const fixedIso = expireIso(p.expireTime)
+    if (fixedIso) w.runsOutAt = fixedIso
     else {
       const expireDays = toNumber(p.expireDays)
       if (expireDays !== undefined) {
