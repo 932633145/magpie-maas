@@ -257,11 +257,19 @@ function usageFromOverview(d, tenantId) {
       w.used = pTotal > 0 ? (100 * pUsed) / pTotal : 0
       w.display = `${fmtNum(pRemain ?? pTotal - pUsed)} / ${fmtNum(pTotal)} credits`
     }
-    if (p.expireTime) w.resetsAt = String(p.expireTime)
+    // 到期作废（不是周期重置）：宿主用 runsOutAt 表示“届时剩下的会失效”，
+    // 写进 resetsAt 会被当成会恢复额度的重置时间。
+    if (p.expireTime) w.runsOutAt = String(p.expireTime)
     else {
       const expireDays = toNumber(p.expireDays)
-      if (expireDays !== undefined) w.resetsAt = new Date(Date.now() + expireDays * 86400000).toISOString()
+      if (expireDays !== undefined) {
+        // 接口只给剩余天数、没有固定的发放/开始时间可作基准，只能按当前时刻换算；
+        // 因此这个到期时间会随每次刷新漂移，仅作近似值。
+        w.runsOutAt = new Date(Date.now() + expireDays * 86400000).toISOString()
+      }
     }
+    // 到期时该套餐的剩余额度会作废；runsOut 表示“届时损失多少”。
+    if (w.runsOutAt && pRemain !== undefined) w.runsOut = Math.max(0, pRemain)
     windows.push(w)
   }
 

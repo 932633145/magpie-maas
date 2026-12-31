@@ -181,6 +181,11 @@ test("auth.usage 读控制台 credit plan overview 并给出 Credits 余额", as
     assert.equal(u.windows[0].balanceText, "72,000")
     assert.equal(u.windows[0].limit, 100000)
     assert.equal(u.plan, "Token Plan for Agent")
+    const pkg = u.windows[2]
+    assert.equal(pkg.name, "MaaS 进阶版 Credit 套餐")
+    assert.equal(pkg.runsOutAt, "2026-12-30")
+    assert.equal(pkg.resetsAt, undefined)
+    assert.equal(pkg.runsOut, 72000)
     assert.equal(seen[0].url, "https://maas.antdigital.com/api/v1/tenants/tenant-1/credit/plan/overview")
     assert.equal(seen[0].cookie, "sid=abc")
   } finally {
@@ -248,7 +253,35 @@ test("usageFromOverview 保留小数（8999.9913 → 8,999.99），并用 total-
   assert.ok(pkg.amount > 0 && pkg.amount < 0.01)
   assert.equal(pkg.display, "1,999.99 / 2,000 credits")
   assert.ok(pkg.used > 0)
-  assert.ok(pkg.resetsAt)
+  assert.equal(pkg.resetsAt, undefined)
+  assert.equal(typeof pkg.runsOutAt, "string")
+  const delta = Date.parse(pkg.runsOutAt) - Date.now()
+  assert.ok(delta > 29 * 86400000 && delta <= 30 * 86400000)
+  assert.equal(pkg.runsOut, 1999.9913)
+})
+
+test("activePackages 的到期写入 runsOutAt（不是 resetsAt）：expireTime 透传、expireDays 近似、无到期不编造", () => {
+  const now = Date.now()
+  const u = _internal.usageFromOverview({
+    totalCredit: 350,
+    totalRemainingCredit: 300,
+    activePackages: [
+      { packageDisplayName: "固定到期", totalCredit: 100, remainingCredit: 80, expireTime: "2026-12-30T15:59:59Z" },
+      { packageDisplayName: "按天到期", totalCredit: 200, remainingCredit: 170, expireDays: 7 },
+      { packageDisplayName: "无到期信息", totalCredit: 50, remainingCredit: 50 },
+    ],
+  }, "t1")
+  const [fixed, days, none] = u.windows.slice(1)
+  assert.equal(fixed.runsOutAt, "2026-12-30T15:59:59Z")
+  assert.equal(fixed.resetsAt, undefined)
+  assert.equal(fixed.runsOut, 80)
+  assert.equal(days.resetsAt, undefined)
+  const delta = Date.parse(days.runsOutAt) - now
+  assert.ok(delta > 6.99 * 86400000 && delta <= 7 * 86400000)
+  assert.equal(days.runsOut, 170)
+  assert.equal(none.runsOutAt, undefined)
+  assert.equal(none.runsOut, undefined)
+  assert.equal(none.resetsAt, undefined)
 })
 
 test("usageFromOverview 大额整数保持原格式，true zero 仍显示 0", () => {
