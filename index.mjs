@@ -45,6 +45,15 @@ function fmtNum(n) {
   return x.toLocaleString("en-US", { maximumFractionDigits: 2 })
 }
 
+/** 到期时刻 → ISO；magpie 的 runsOutAt 只认 ISO / 时间戳（日期字符串整条会被丢掉）。
+ *  纯日期按北京时间（UTC+8）当天 23:59:59 补全，不随运行机器的时区漂移。 */
+function expireIso(value) {
+  const s = String(value ?? "").trim()
+  if (!s) return ""
+  const ms = Date.parse(s.includes("T") ? s : `${s}T23:59:59+08:00`)
+  return Number.isNaN(ms) ? "" : new Date(ms).toISOString()
+}
+
 function bearerHeaders(apiKey) {
   return {
     Authorization: `Bearer ${apiKey}`,
@@ -222,10 +231,11 @@ function usageFromOverview(d, tenantId) {
     }
     if (total !== undefined) w.limit = total
     windows.push(w)
-  } else if (total !== undefined && used !== undefined) {
+  } else if (total !== undefined && total > 0 && used !== undefined) {
+    // total 为 0 时没有可算的百分比（0/0 会伪造“已用 0%”的窗口），不产出 Credits 窗口。
     windows.push({
       name: "Credits",
-      used: total > 0 ? (100 * used) / total : 0,
+      used: (100 * used) / total,
       amount: used,
       limit: total,
       unit: "credits",
@@ -257,11 +267,22 @@ function usageFromOverview(d, tenantId) {
       w.used = pTotal > 0 ? (100 * pUsed) / pTotal : 0
       w.display = `${fmtNum(pRemain ?? pTotal - pUsed)} / ${fmtNum(pTotal)} credits`
     }
-    if (p.expireTime) w.resetsAt = String(p.expireTime)
+    // 到期作废（不是周期重置）：宿主用 runsOutAt 表示“届时剩下的会失效”，
+    // 写进 resetsAt 会被当成会恢复额度的重置时间。
+    // 宿主只认 ISO / 时间戳：日期字符串（如 "2026-12-30"）先补全成北京时间 23:59:59 的 ISO，
+    // 否则整条 runsOutAt/runsOut 会被丢掉；解析不了时退回 expireDays。
+    const fixedIso = expireIso(p.expireTime)
+    if (fixedIso) w.runsOutAt = fixedIso
     else {
       const expireDays = toNumber(p.expireDays)
-      if (expireDays !== undefined) w.resetsAt = new Date(Date.now() + expireDays * 86400000).toISOString()
+      if (expireDays !== undefined) {
+        // 接口只给剩余天数、没有固定的发放/开始时间可作基准，只能按当前时刻换算；
+        // 因此这个到期时间会随每次刷新漂移，仅作近似值。
+        w.runsOutAt = new Date(Date.now() + expireDays * 86400000).toISOString()
+      }
     }
+    // 到期时该套餐的剩余额度会作废；runsOut 表示“届时损失多少”。
+    if (w.runsOutAt && pRemain !== undefined) w.runsOut = Math.max(0, pRemain)
     windows.push(w)
   }
 

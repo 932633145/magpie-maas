@@ -181,6 +181,12 @@ test("auth.usage 读控制台 credit plan overview 并给出 Credits 余额", as
     assert.equal(u.windows[0].balanceText, "72,000")
     assert.equal(u.windows[0].limit, 100000)
     assert.equal(u.plan, "Token Plan for Agent")
+    const pkg = u.windows[2]
+    assert.equal(pkg.name, "MaaS 进阶版 Credit 套餐")
+    // 上游只给日期（"2026-12-30"）：补成北京时间当天 23:59:59 的 ISO，宿主才认
+    assert.equal(pkg.runsOutAt, "2026-12-30T15:59:59.000Z")
+    assert.equal(pkg.resetsAt, undefined)
+    assert.equal(pkg.runsOut, 72000)
     assert.equal(seen[0].url, "https://maas.antdigital.com/api/v1/tenants/tenant-1/credit/plan/overview")
     assert.equal(seen[0].cookie, "sid=abc")
   } finally {
@@ -248,13 +254,53 @@ test("usageFromOverview 保留小数（8999.9913 → 8,999.99），并用 total-
   assert.ok(pkg.amount > 0 && pkg.amount < 0.01)
   assert.equal(pkg.display, "1,999.99 / 2,000 credits")
   assert.ok(pkg.used > 0)
-  assert.ok(pkg.resetsAt)
+  assert.equal(pkg.resetsAt, undefined)
+  assert.equal(typeof pkg.runsOutAt, "string")
+  const delta = Date.parse(pkg.runsOutAt) - Date.now()
+  assert.ok(delta > 29 * 86400000 && delta <= 30 * 86400000)
+  assert.equal(pkg.runsOut, 1999.9913)
+})
+
+test("activePackages 的到期写入 runsOutAt（不是 resetsAt）：expireTime 归一成 ISO、expireDays 近似、无到期不编造", () => {
+  const now = Date.now()
+  const u = _internal.usageFromOverview({
+    totalCredit: 350,
+    totalRemainingCredit: 300,
+    activePackages: [
+      { packageDisplayName: "固定到期", totalCredit: 100, remainingCredit: 80, expireTime: "2026-12-30T15:59:59Z" },
+      { packageDisplayName: "按天到期", totalCredit: 200, remainingCredit: 170, expireDays: 7 },
+      { packageDisplayName: "无到期信息", totalCredit: 50, remainingCredit: 50 },
+      { packageDisplayName: "坏到期日退回天数", totalCredit: 60, remainingCredit: 40, expireTime: "not-a-date", expireDays: 3 },
+    ],
+  }, "t1")
+  const [fixed, days, none, bad] = u.windows.slice(1)
+  assert.equal(fixed.runsOutAt, "2026-12-30T15:59:59.000Z")
+  assert.equal(fixed.resetsAt, undefined)
+  assert.equal(fixed.runsOut, 80)
+  assert.equal(days.resetsAt, undefined)
+  const delta = Date.parse(days.runsOutAt) - now
+  assert.ok(delta > 6.99 * 86400000 && delta <= 7 * 86400000 + 5000)
+  assert.equal(days.runsOut, 170)
+  assert.equal(none.runsOutAt, undefined)
+  assert.equal(none.runsOut, undefined)
+  assert.equal(none.resetsAt, undefined)
+  // expireTime 解析不了时退回 expireDays 近似，而不是写一个宿主读不懂的字符串
+  const badDelta = Date.parse(bad.runsOutAt) - now
+  assert.ok(badDelta > 2.99 * 86400000 && badDelta <= 3 * 86400000 + 5000, `badDelta=${badDelta}`)
+  assert.equal(bad.runsOut, 40)
+  assert.equal(bad.resetsAt, undefined)
 })
 
 test("usageFromOverview 大额整数保持原格式，true zero 仍显示 0", () => {
   const u = _internal.usageFromOverview({ totalCredit: 13000, totalRemainingCredit: 13000, monthlyConsumedCredit: 0 }, "t1")
   assert.equal(u.windows[0].balanceText, "13,000")
   assert.equal(u.windows[1].display, "0 credits")
+})
+
+test("usageFromOverview total=0 且 used=0 时不产出“已用 0%”的假 Credits 窗口", () => {
+  const u = _internal.usageFromOverview({ totalCredit: 0, totalConsumedCredit: 0 }, "t1")
+  assert.equal(u.windows.some((w) => w.name === "Credits"), false)
+  assert.deepEqual(u.windows, [])
 })
 
 test("clientBrowserLoginAuthorize: oauth 返回 method=auto 的云端中转页面，不再让用户粘贴验证码", async () => {

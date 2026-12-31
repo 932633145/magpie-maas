@@ -106,7 +106,10 @@ GET https://maas.antdigital.com/api/v1/model-service/public/page-list?free=true&
 - `totalCredit` → `Credits.limit`；`monthlyConsumedCredit` → 「本月已消费 Credits」（`0.0087 → 0.01 credits`）。
 - `activePackages[]` → 每条一个 `aside` 窗口。真实接口没有 `usedCredit`，用 `totalCredit - remainingCredit` 算已用
   （如 `2000 - 1999.9913 = 0.0087`），显示 `1,999.99 / 2,000 credits`，并给出百分比。
-- 到期：有 `expireTime` 用它，否则用 `expireDays` 按当前时间换算 `resetsAt`。
+- 到期：有 `expireTime` 且能解析时用它（日期字符串如 `2026-12-30` 补成北京时间当天 23:59:59 的 ISO，带时区的转成 ISO——
+  宿主只认 ISO / 时间戳，原样字符串整条会被丢掉），否则用 `expireDays` 按当前时间换算；写入的是到期作废字段 `runsOutAt`（不是周期重置 `resetsAt`），
+  到期作废的金额写入 `runsOut`（= 该套餐剩余 credits）。接口只给剩余天数时没有固定的发放/开始时间可作基准，
+  这个到期时间会随每次刷新漂移，仅作近似值。
 - 其它：`totalConsumedCredit`；Magpie 读 quota 本身会按需刷新（约 1 分钟内缓存，可在 Usage 页点刷新/`magpie quota refresh dtmaas` 强制重读）。
 
 ## 开发 / 测试
