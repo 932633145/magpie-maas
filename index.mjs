@@ -222,10 +222,11 @@ function usageFromOverview(d, tenantId) {
     }
     if (total !== undefined) w.limit = total
     windows.push(w)
-  } else if (total !== undefined && used !== undefined) {
+  } else if (total !== undefined && total > 0 && used !== undefined) {
+    // total 为 0 时没有可算的百分比（0/0 会伪造“已用 0%”的窗口），不产出 Credits 窗口。
     windows.push({
       name: "Credits",
-      used: total > 0 ? (100 * used) / total : 0,
+      used: (100 * used) / total,
       amount: used,
       limit: total,
       unit: "credits",

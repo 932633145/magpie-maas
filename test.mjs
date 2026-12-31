@@ -290,6 +290,12 @@ test("usageFromOverview 大额整数保持原格式，true zero 仍显示 0", ()
   assert.equal(u.windows[1].display, "0 credits")
 })
 
+test("usageFromOverview total=0 且 used=0 时不产出“已用 0%”的假 Credits 窗口", () => {
+  const u = _internal.usageFromOverview({ totalCredit: 0, totalConsumedCredit: 0 }, "t1")
+  assert.equal(u.windows.some((w) => w.name === "Credits"), false)
+  assert.deepEqual(u.windows, [])
+})
+
 test("clientBrowserLoginAuthorize: oauth 返回 method=auto 的云端中转页面，不再让用户粘贴验证码", async () => {
   const hooks = await MaasPlugin({})
   const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
